@@ -1,30 +1,97 @@
 #### PRADS INSTALL
 
-# apt-get install prads
+### Dependencies
 
-### or, from source
+libpcap, libpcre2-8, Vectorscan (or Hyperscan), libresolv
 
-## dependencies
-libpcap0.8 (>= 0.9.8), libpcre3 (>= 8.10), libresolv
+# On an Ubuntu/Debian system:
+$ sudo apt-get install build-essential cmake pkg-config \
+      libpcap-dev libpcre2-dev libvectorscan-dev
 
-# On an Ubuntu system:
-$ sudo apt-get install rst2man libpcap0.8-dev libpcre3-dev
-$ git clone git://github.com/gamelinux/prads.git
+  (if libvectorscan-dev is unavailable, libhyperscan-dev works too)
+
+# To build the bundled nDPI engine you also need the autotools chain:
+$ sudo apt-get install autoconf automake libtool
+
+$ git clone https://github.com/CyberTaoFlow/prads.git
 $ cd prads
+
+
+### Build with CMake (recommended)
+
+$ cmake -S . -B build
+$ cmake --build build -j$(nproc)
+$ sudo cmake --install build
+
+By default this fetches nDPI from upstream git and links it statically, so the
+resulting binary is self-contained and needs no nDPI installed on the host.
+
+
+## nDPI options
+
+nDPI provides deep packet inspection (TLS/JA4, HTTP, SSH/HASSH, Kerberos, ...)
+on top of the native PRADS signature engine.  Two independent knobs control it:
+
+  -DPRADS_ENABLE_NDPI=ON|OFF      enable the DPI engine            (default ON)
+  -DPRADS_NDPI_PROVIDER=BUNDLED   build nDPI from upstream git (default)
+  -DPRADS_NDPI_PROVIDER=SYSTEM    use an nDPI already installed
+  -DPRADS_NDPI_LINK=STATIC        link libndpi.a into prads    (default)
+  -DPRADS_NDPI_LINK=SHARED        link against libndpi.so
+
+# Self-contained binary, nDPI built from upstream and statically linked
+# (this is the default):
+$ cmake -S . -B build
+
+# Dynamically link against a bundled nDPI build.  The shared library is
+# installed alongside prads and found via rpath:
+$ cmake -S . -B build -DPRADS_NDPI_LINK=SHARED
+
+# Use the distribution's nDPI package instead of building one:
+$ cmake -S . -B build -DPRADS_NDPI_PROVIDER=SYSTEM -DPRADS_NDPI_LINK=SHARED
+
+# Build without any DPI support:
+$ cmake -S . -B build -DPRADS_ENABLE_NDPI=OFF
+
+# Pin a specific upstream nDPI revision (tag, branch or commit):
+$ cmake -S . -B build -DPRADS_NDPI_GIT_TAG=5.0
+
+# Pass extra flags through to nDPI's ./configure:
+$ cmake -S . -B build -DPRADS_NDPI_CONFIGURE_ARGS=--with-maxminddb
+
+Verify DPI is active at runtime -- prads logs this line on startup:
+
+    [*] nDPI <revision> initialized (<N> bytes/flow)
+
+If that line is absent, prads was built without nDPI support.
+
+
+## Other CMake options
+
+  -DPRADS_DEBUG=ON           debug build (-g, DEBUG defined)
+  -DPRADS_BUILD_STATIC=ON    fully static prads binary
+  -DPRADS_USE_JEMALLOC=ON    link against jemalloc
+  -DPRADS_USE_TCMALLOC=ON    link against tcmalloc
+  -DPRADS_CONFDIR=<path>     runtime signature/config directory
+
+
+### Build with the legacy Makefile
+
 $ make
 $ sudo make install
 
-# On a FreeBSD system (C version)
-$ pkg_add -r pcre git gmake py26-docutils
-$ git clone git://github.com/gamelinux/prads.git
-$ cd prads
+# On a FreeBSD system
+$ pkg install pcre2 git gmake py-docutils
 $ gmake
 
-*Note: Installer doesn't work on FreeBSD, so manually copy, or symlink, the binary and config files.
+*Note: Installer doesn't work on FreeBSD, so manually copy, or symlink, the
+binary and config files.
 
 
-### Compile-time options
+### Makefile compile-time options
 remember to `make clean` first!
+
+## Build with nDPI (requires an nDPI source tree)
+$ make NDPI=y NDPIDIR=/path/to/nDPI
 
 ## Static install
 $ make static
@@ -47,5 +114,3 @@ $ cd libpcap && ./configure --disable-dbus && make -j2 && cd ..
 $ make PCAPDIR=libpcap
 
 *Note* that prads will now always look for libpcap in that directory!
-
-

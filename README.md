@@ -35,11 +35,43 @@ Vectorscan (Hyperscan) + PCRE2 hybrid:
 - Compiled Vectorscan databases are cached to disk and reloaded on startup,
   avoiding recompilation when signatures haven't changed
 
+### nDPI Deep Packet Inspection
+
+An optional nDPI engine runs alongside the native signature engine, adding
+TLS/QUIC (SNI, JA4, ALPN, certificate), HTTP, SSH/HASSH and Kerberos metadata
+plus nDPI security risk flags.
+
+The CMake build fetches nDPI from upstream git and links it **statically by
+default**, so the resulting binary is self-contained:
+
+```sh
+cmake -S . -B build && cmake --build build -j$(nproc)
+```
+
+| Option | Values | Default | Purpose |
+| --- | --- | --- | --- |
+| `PRADS_ENABLE_NDPI` | `ON` / `OFF` | `ON` | Enable the DPI engine |
+| `PRADS_NDPI_PROVIDER` | `BUNDLED` / `SYSTEM` | `BUNDLED` | Build nDPI from upstream git, or use an installed one |
+| `PRADS_NDPI_LINK` | `STATIC` / `SHARED` | `STATIC` | Link `libndpi.a` into prads, or against `libndpi.so` |
+| `PRADS_NDPI_GIT_TAG` | tag/branch/commit | `5.0` | Pin the upstream nDPI revision |
+| `PRADS_NDPI_CONFIGURE_ARGS` | string | *(empty)* | Extra flags for nDPI's `./configure` |
+
+Building the bundled nDPI additionally requires `autoconf`, `automake` and
+`libtool`. Confirm DPI is active — prads logs this on startup:
+
+```text
+[*] nDPI 5.0.0-1-375f99e initialized (1208 bytes/flow)
+```
+
+See [doc/INSTALL](doc/INSTALL) for the full option list.
+
 ### Build Improvements
 
 - PF_RING support is now guarded behind a `HAVE_PFRING` preprocessor flag,
   allowing clean builds without PF_RING installed
 - CMake build support added alongside the existing Makefile
+- nDPI is wired into the CMake build with automatic upstream fetching and
+  selectable static/shared linkage
 
 ### Python Analysis Tools
 

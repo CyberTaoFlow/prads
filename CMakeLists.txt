@@ -14,6 +14,22 @@ option(PRADS_USE_JEMALLOC  "Link against jemalloc"        OFF)
 option(PRADS_USE_TCMALLOC  "Link against tcmalloc"        OFF)
 option(PRADS_BUILD_STATIC  "Build a fully-static binary"  OFF)
 option(PRADS_DEBUG          "Enable debug build"           OFF)
+option(PRADS_ENABLE_NDPI   "Enable the nDPI deep packet inspection engine" ON)
+
+# How nDPI is obtained and linked.  Defaults give a self-contained binary:
+# nDPI is fetched from upstream and statically linked into prads.
+set(PRADS_NDPI_PROVIDER "BUNDLED" CACHE STRING
+    "Where nDPI comes from: BUNDLED (build from upstream git) or SYSTEM")
+set_property(CACHE PRADS_NDPI_PROVIDER PROPERTY STRINGS BUNDLED SYSTEM)
+
+set(PRADS_NDPI_LINK "STATIC" CACHE STRING
+    "How nDPI is linked: STATIC (self-contained) or SHARED")
+set_property(CACHE PRADS_NDPI_LINK PROPERTY STRINGS STATIC SHARED)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+# Needed early: the nDPI wiring below references CMAKE_INSTALL_LIBDIR.
+include(GNUInstallDirs)
 
 # -------------------------------------------------------------------
 # Config directory (signatures, fingerprints)
@@ -78,6 +94,11 @@ endif()
 # resolv
 find_library(RESOLV_LIBRARY NAMES resolv)
 
+# nDPI (optional deep packet inspection engine)
+if(PRADS_ENABLE_NDPI)
+    include(NDPI)
+endif()
+
 # -------------------------------------------------------------------
 # Sources
 # -------------------------------------------------------------------
@@ -108,6 +129,10 @@ set(PRADS_SOURCES
     src/output-plugins/log_sguil.c
 )
 
+if(PRADS_ENABLE_NDPI)
+    list(APPEND PRADS_SOURCES src/ndpi_engine.c)
+endif()
+
 # -------------------------------------------------------------------
 # Target
 # -------------------------------------------------------------------
@@ -128,6 +153,30 @@ target_link_libraries(prads PRIVATE
     stdc++
     m
 )
+
+if(PRADS_ENABLE_NDPI)
+    target_compile_definitions(prads PRIVATE HAVE_NDPI)
+    target_link_libraries(prads PRIVATE prads::ndpi)
+
+    # nDPI is built by ExternalProject at build time; make sure that finishes
+    # before anything in prads tries to #include <ndpi_api.h>.
+    if(PRADS_NDPI_EXTERNAL_TARGET)
+        add_dependencies(prads ${PRADS_NDPI_EXTERNAL_TARGET})
+    endif()
+
+    # A bundled shared libndpi lives in the build tree and is installed
+    # alongside prads, so the binary needs an rpath to find it at runtime.
+    if(PRADS_NDPI_BUNDLED_LIBDIR AND PRADS_NDPI_LINK STREQUAL "SHARED")
+        set_target_properties(prads PROPERTIES
+            BUILD_RPATH   "${PRADS_NDPI_BUNDLED_LIBDIR}"
+            INSTALL_RPATH "${CMAKE_INSTALL_FULL_LIBDIR}")
+        install(DIRECTORY "${PRADS_NDPI_BUNDLED_LIBDIR}/"
+                DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+                FILES_MATCHING
+                    PATTERN "libndpi.so*"
+                    PATTERN "pkgconfig" EXCLUDE)
+    endif()
+endif()
 
 if(PRADS_USE_JEMALLOC)
     find_library(JEMALLOC_LIB jemalloc)
@@ -162,8 +211,6 @@ endif()
 # -------------------------------------------------------------------
 # Install
 # -------------------------------------------------------------------
-include(GNUInstallDirs)
-
 install(TARGETS prads RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 install(FILES etc/prads.conf DESTINATION ${PRADS_CONFDIR})
