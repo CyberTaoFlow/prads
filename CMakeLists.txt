@@ -109,6 +109,7 @@ set(PRADS_SOURCES
     src/assets.c
     src/cxt.c
     src/bstrlib.c
+    src/community_id.c
     src/sig_tcp.c
     src/mac.c
     src/dhcp.c
@@ -130,7 +131,9 @@ set(PRADS_SOURCES
 )
 
 if(PRADS_ENABLE_NDPI)
-    list(APPEND PRADS_SOURCES src/ndpi_engine.c)
+    list(APPEND PRADS_SOURCES
+        src/ndpi_engine.c
+        src/output-plugins/log_ndpi_json.c)
 endif()
 
 # -------------------------------------------------------------------
@@ -206,6 +209,24 @@ if(GIT_VERSION)
     target_compile_definitions(prads PRIVATE RELEASE="${GIT_VERSION}")
 else()
     target_compile_definitions(prads PRIVATE RELEASE="")
+endif()
+
+# -------------------------------------------------------------------
+# Tests
+# -------------------------------------------------------------------
+option(PRADS_BUILD_TESTS "Build the test suite" ON)
+
+if(PRADS_BUILD_TESTS)
+    enable_testing()
+
+    # Community ID conformance against the reference implementation's
+    # published baselines.  The value is an interop contract with Zeek and
+    # Suricata, so a regression here is silently corrupted correlation.
+    add_executable(test_community_id
+        tests/test_community_id.c
+        src/community_id.c)
+    target_include_directories(test_community_id PRIVATE src/)
+    add_test(NAME community_id COMMAND test_community_id)
 endif()
 
 # -------------------------------------------------------------------

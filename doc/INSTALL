@@ -65,6 +65,40 @@ Verify DPI is active at runtime -- prads logs this line on startup:
 If that line is absent, prads was built without nDPI support.
 
 
+## Output streams and correlation
+
+prads writes two independent streams:
+
+  asset log (CSV)   native signature-engine results; -l / asset_log=
+  nDPI log (NDJSON) deep packet inspection results;  ndpi_json=
+
+Both carry a community ID (https://github.com/corelight/community-id-spec)
+for the flow -- the asset log as its last column, the nDPI stream as the
+"community_id" field.  Zeek and Suricata compute the same value, so all three
+can be joined on it.
+
+Set the seed to whatever your other sensors use, in prads.conf:
+
+  community_id_seed=0
+
+or in the environment, which wins over the config file:
+
+  PRADS_COMMUNITY_ID_SEED=1 prads -r capture.pcap
+
+To enable the nDPI stream (needs a build with nDPI):
+
+  ndpi_json=/var/log/prads-ndpi.json
+
+
+## Running the tests
+
+  $ cmake -S . -B build
+  $ cmake --build build -j$(nproc)
+  $ ctest --test-dir build --output-on-failure
+
+Disable with -DPRADS_BUILD_TESTS=OFF.
+
+
 ## Other CMake options
 
   -DPRADS_DEBUG=ON           debug build (-g, DEBUG defined)

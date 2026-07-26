@@ -48,6 +48,15 @@ output_plugin *init_log_file ()
    return &p_file;
 }
 
+/* The trailing community_id column.  Empty when the record has no flow behind
+ * it (ARP) or the identifier could not be computed. */
+static const char *file_community_id (connection *cxt)
+{
+    if (cxt == NULL || cxt->community_id[0] == '\0')
+        return "";
+    return cxt->community_id;
+}
+
 /* ----------------------------------------------------------
  * FUNCTION : init_output_log_file
  * DESC     : This function initialize the output file.
@@ -99,7 +108,7 @@ reopen:
 
         if (*mode == 'w'){
             /* File did not exist, create new.. */
-            fprintf(fp, "asset,vlan,port,proto,service,[service-info],distance,discovered\n");
+            fprintf(fp, "asset,vlan,port,proto,service,[service-info],distance,discovered,community_id\n");
         }
         /* File does exist, read it into data structure. */
         fclose(fp);
@@ -252,15 +261,17 @@ void file_arp (output_plugin *log, asset *main)
         return;
     }
     u_ntop(main->ip_addr, main->af, ip_addr_s);
+    /* ARP sightings are not tied to a flow, so the community_id column stays
+     * empty for them. */
     if (main->macentry != NULL) {
         /* ip,0,0,ARP (mac-resolved),mac-address,timstamp */
         /* XXX: vendor info breaks csv niceness */
-        fprintf((FILE*)log->data, "%s,%u,0,0,ARP,[%s,(%s)],0,%lu\n", ip_addr_s,
-            main->vlan ? ntohs(main->vlan) : 0, hex2mac(main->mac_addr), 
+        fprintf((FILE*)log->data, "%s,%u,0,0,ARP,[%s,(%s)],0,%lu,\n", ip_addr_s,
+            main->vlan ? ntohs(main->vlan) : 0, hex2mac(main->mac_addr),
             main->macentry->vendor, main->last_seen);
     } else {
         /* ip,0,0,ARP,mac-address,timstamp */
-        fprintf((FILE*)log->data, "%s,%u,0,0,ARP,[%s],0,%lu\n", ip_addr_s,
+        fprintf((FILE*)log->data, "%s,%u,0,0,ARP,[%s],0,%lu,\n", ip_addr_s,
             main->vlan ? ntohs(main->vlan) : 0,hex2mac(main->mac_addr), main->last_seen);
     }
     fflush((FILE*)log->data);
@@ -294,7 +305,8 @@ file_service (output_plugin* log,asset *main, serv_asset *service, connection *c
         }
 
         tmp_ttl = normalize_ttl(service->ttl);
-        fprintf((FILE*)log->data, ",%d,%lu\n",tmp_ttl - service->ttl,service->last_seen);
+        fprintf((FILE*)log->data, ",%d,%lu,%s\n", tmp_ttl - service->ttl,
+            service->last_seen, file_community_id(cxt));
         fflush((FILE*)log->data);
     } else {
         if(log->flags & CONFIG_VERBOSE )
@@ -379,7 +391,8 @@ file_os (output_plugin *log, asset *main, os_asset *os, connection *cxt)
     if (os->uptime) fprintf((FILE*)log->data, ":uptime:%dhrs",os->uptime/360000);
 
     tmp_ttl = normalize_ttl(os->ttl);
-    fprintf((FILE*)log->data, "],%d,%lu\n",tmp_ttl - os->ttl, os->last_seen);   
+    fprintf((FILE*)log->data, "],%d,%lu,%s\n", tmp_ttl - os->ttl, os->last_seen,
+        file_community_id(cxt));
     fflush((FILE*)log->data);
 }
 

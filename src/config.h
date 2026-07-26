@@ -106,6 +106,10 @@ typedef struct _globalconfig {
     dhcp_fp_entry **sig_dhcp;           /* DHCP signature hash */
     char        *bpf_file;              /* filename of BPF file to load */
     uint8_t      tcpopt_parsable;
+    uint16_t     community_id_seed;     /* seed for community ID flow hashing */
+#ifdef HAVE_NDPI
+    char        *ndpi_json;             /* Path to the nDPI NDJSON stream */
+#endif
 #ifdef HAVE_NDPI
     void        *ndpi_module;          /* ndpi_detection_module_struct* */
     void        *ndpi_gctx;            /* ndpi_global_context* */

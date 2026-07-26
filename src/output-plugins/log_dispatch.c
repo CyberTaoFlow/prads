@@ -14,6 +14,7 @@
 #include "log_fifo.h"
 #include "log_ringbuffer.h"
 #include "log_sguil.h"
+#include "log_ndpi_json.h"
 
 int n_outputs = 0;
 output_plugin *log_output[LOG_MAX];
@@ -22,7 +23,9 @@ output_plugin *log_output[LOG_MAX];
 int init_logging(int logtype, const char *file, int flags)
 {
    int rc;
-   output_plugin *log_fun;
+   /* LOG_UNIFIED and the default arm fall through without assigning, so this
+    * must start out NULL rather than holding stack garbage. */
+   output_plugin *log_fun = NULL;
    switch (logtype)
    {
       case LOG_FILE:
@@ -40,6 +43,11 @@ int init_logging(int logtype, const char *file, int flags)
       case LOG_SGUIL:
          log_fun = init_log_sguil();
          break;
+#ifdef HAVE_NDPI
+      case LOG_NDPI_JSON:
+         log_fun = init_log_ndpi_json();
+         break;
+#endif
       /* these types might be coming */
       case LOG_UNIFIED:
          break;
@@ -113,6 +121,15 @@ void log_asset_service (asset *main, serv_asset *service, connection *cxt)
 #endif
     log_foo(service, log_output, n_outputs, main, service, cxt);
 }
+
+#ifdef HAVE_NDPI
+/* Deep packet inspection results travel on their own channel; only the nDPI
+ * JSON plugin implements this callback, so the native outputs are untouched. */
+void log_dpi (dpi_asset *dpi, connection *cxt)
+{
+    log_foo(dpi, log_output, n_outputs, dpi, cxt);
+}
+#endif
 
 
 /* log_connection(cxt, fd): write cxt to fd, with the following format:

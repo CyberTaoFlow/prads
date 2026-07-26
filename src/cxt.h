@@ -29,5 +29,6 @@ void cxt_log_buckets(int dummy);
 
 int connection_tracking(packetinfo *pi);
 void reverse_pi_cxt(packetinfo *pi);
+void cxt_set_community_id(connection *cxt, packetinfo *pi);
 
 #endif // CXT_H

@@ -1,3 +1,4 @@
 *.o
 .claude/
 build/
+__pycache__/

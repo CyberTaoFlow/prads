@@ -26,6 +26,7 @@
 #define PRADS_H
 #include "common.h"
 #include "bstrlib.h"
+#include "community_id.h"
 #include <netinet/in.h>
 #include <hs/hs.h>
 #define PCRE2_CODE_UNIT_WIDTH 8
@@ -534,6 +535,7 @@ typedef struct _connection {
     uint8_t  check;               /* Flags spesifying checking */
     struct   _asset *c_asset;     /* pointer to src asset */
     struct   _asset *s_asset;     /* pointer to server asset */
+    char     community_id[COMMUNITY_ID_LEN]; /* flow join key, "" if unset */
 #ifdef HAVE_NDPI
     void    *ndpi_flow;           /* opaque ndpi_flow_struct*, NULL until first pkt */
     uint16_t ndpi_flags;          /* nDPI state tracking flags */

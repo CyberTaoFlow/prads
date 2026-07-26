@@ -598,6 +598,7 @@ class HostAsset:
         self.os_hints_cli  = []
         self.os_hints_mac  = []          # [(os_family, detail, weight, ts)]
         self.client_apps   = []
+        self.community_ids = set()       # flow join keys seen for this asset
         self.first_seen    = None
         self.last_seen     = None
 
@@ -630,6 +631,9 @@ class HostAsset:
 
 _LINE_RE = re.compile(
     r'^([\w.:]+),(\d{1,4}),(\d{1,5}),(\d{1,3}),(\S+?),\[(.*)\],(\d{1,3}),(\d{10})'
+    # Trailing community_id column, added in 0.4.0.  Optional so that logs
+    # written by older builds still parse.
+    r'(?:,(\S*))?'
 )
 
 
@@ -666,6 +670,7 @@ def parse_log_file(filepath, filter_ip=None):
             info  = m.group(6)
             dist  = int(m.group(7))
             ts    = int(m.group(8))
+            cid   = m.group(9) or ''
 
             if ip_filter:
                 if isinstance(ip_filter, str):
@@ -680,6 +685,8 @@ def parse_log_file(filepath, filter_ip=None):
             host = hosts[ip]
             if vlan:
                 host.vlans.add(vlan)
+            if cid:
+                host.community_ids.add(cid)
 
             if svc in ('SYN', 'SYNACK', 'ACK', 'RST', 'FIN'):
                 os_name, details = parse_os_from_syn(info)

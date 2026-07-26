@@ -125,6 +125,10 @@ void set_default_config_options(globalconfig *conf)
     conf->cxtlogdir[0] = '\0';
     conf->cxtfname[0] = '\0';
     conf->tcpopt_parsable = 1;
+    conf->community_id_seed = 0;
+#ifdef HAVE_NDPI
+    conf->ndpi_json = NULL;
+#endif
 }
 
 void parse_config_file(const char* fname)
@@ -288,6 +292,29 @@ void parse_line (globalconfig * conf, bstring line)
     } else if ((biseqcstr(param, "fifo")) == 1) {
         /* FIFO path */
         conf->fifo = bstr2cstr (value, '-');
+    } else if ((biseqcstr(param, "community_id_seed")) == 1) {
+        /* Community ID seed - must match the seed used by Zeek/Suricata
+         * for the identifiers to line up.  PRADS_COMMUNITY_ID_SEED in the
+         * environment overrides this. */
+        char *s = bstr2cstr(value, '-');
+        if (s) {
+            char *end = NULL;
+            unsigned long v;
+            errno = 0;
+            v = strtoul(s, &end, 0);
+            if (errno != 0 || end == s || *end != '\0' || v > 0xffff)
+                elog("[!] invalid community_id_seed '%s', keeping %u\n",
+                     s, conf->community_id_seed);
+            else
+                conf->community_id_seed = (uint16_t)v;
+            bcstrfree(s);
+        }
+#ifdef HAVE_NDPI
+    } else if ((biseqcstr(param, "ndpi_json")) == 1) {
+        /* Path to the nDPI NDJSON stream */
+        if (conf->ndpi_json) free(conf->ndpi_json);
+        conf->ndpi_json = bstr2cstr(value, '-');
+#endif
     } else if ((biseqcstr(param, "ringbuffer")) == 1) {
         /* Ringbuffer */
         if (!conf->ringbuffer)

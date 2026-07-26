@@ -57,7 +57,52 @@ connection *cxt_new(packetinfo *pi)
     cxt->s_asset = NULL;
     cxt->reversed = 0;
 
+    cxt_set_community_id(cxt, pi);
+
     return cxt;
+}
+
+/*
+ * Compute the flow's community ID once, at connection creation.  The value is
+ * direction-independent, so it stays valid even if the connection is later
+ * reversed by reverse_pi_cxt().
+ *
+ * ICMP carries no ports; the spec derives port equivalents from the message
+ * type and code instead, so those are what we hand over.
+ */
+void cxt_set_community_id(connection *cxt, packetinfo *pi)
+{
+    const void *saddr, *daddr;
+    uint16_t sport, dport;
+
+    cxt->community_id[0] = '\0';
+
+    if (cxt->af == AF_INET) {
+        saddr = &cxt->s_ip.s6_addr32[0];
+        daddr = &cxt->d_ip.s6_addr32[0];
+    } else if (cxt->af == AF_INET6) {
+        saddr = &cxt->s_ip;
+        daddr = &cxt->d_ip;
+    } else {
+        return;
+    }
+
+    if (cxt->proto == IPPROTO_ICMP && pi->icmph != NULL) {
+        sport = pi->icmph->type;
+        dport = pi->icmph->code;
+    } else if (cxt->proto == IPPROTO_ICMPV6 && pi->icmp6h != NULL) {
+        sport = pi->icmp6h->type;
+        dport = pi->icmp6h->code;
+    } else {
+        /* cxt ports are stored in network byte order */
+        sport = ntohs(cxt->s_port);
+        dport = ntohs(cxt->d_port);
+    }
+
+    if (community_id_v1(cxt->community_id, sizeof(cxt->community_id),
+                        config.community_id_seed, cxt->af, saddr, daddr,
+                        cxt->proto, sport, dport) != 0)
+        cxt->community_id[0] = '\0';
 }
 
 int connection_tracking(packetinfo *pi)

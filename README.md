@@ -35,11 +35,67 @@ Vectorscan (Hyperscan) + PCRE2 hybrid:
 - Compiled Vectorscan databases are cached to disk and reloaded on startup,
   avoiding recompilation when signatures haven't changed
 
+### Community ID Flow Correlation
+
+Every flow gets a [community ID](https://github.com/corelight/community-id-spec)
+(version 1), the same join key Zeek, Suricata and Arkime emit. It appears as
+the last column of the asset log and as `community_id` in the nDPI JSON
+stream, so prads output correlates both with itself and with those tools.
+
+The implementation is verified against the reference implementation's full
+published baselines (IPv4/IPv6, TCP, UDP, SCTP, ICMP, ICMPv6 and port-less
+protocols, seeded and unseeded) — run `ctest` to check.
+
+Set the seed to match your other sensors, either in `prads.conf`:
+
+```ini
+community_id_seed=0
+```
+
+or via the environment, which takes precedence:
+
+```sh
+PRADS_COMMUNITY_ID_SEED=1 prads -r capture.pcap
+```
+
+The asset log's `community_id` column is appended after `discovered`, so
+existing positional parsers keep working; the bundled Python tools read it
+when present and tolerate its absence in older logs.
+
 ### nDPI Deep Packet Inspection
 
 An optional nDPI engine runs alongside the native signature engine, adding
 TLS/QUIC (SNI, JA4, ALPN, certificate), HTTP, SSH/HASSH and Kerberos metadata
 plus nDPI security risk flags.
+
+DPI results go to their **own newline-delimited JSON stream**, not into the
+asset CSV. The two engines have incompatible output shapes: prads' native
+output is asset-scoped and flat, while nDPI's is flow-scoped, sparse and full
+of attacker-controlled strings (hostnames, user agents, certificate DNs)
+containing commas, colons and brackets that cannot survive the CSV's unquoted
+`[service:application]` column. Keeping them separate also stops the two
+engines from overwriting each other in the asset log's single
+`(port, proto)` service slot.
+
+Enable it in `prads.conf`:
+
+```ini
+ndpi_json=/var/log/prads-ndpi.json
+```
+
+Each line is one JSON object, joined to the asset log on `community_id`:
+
+```json
+{"ts":1700000004,"cxid":1,"community_id":"1:k3Rzy70dE0nq21gEDp/kffKFQfk=",
+ "src_ip":"10.0.0.10","src_port":43210,"dst_ip":"10.0.0.20","dst_port":80,
+ "proto":6,"role":"server","final":true,"proto_name":"HTTP","category":"Web",
+ "confidence":"DPI","hostname":"www.example.com","http_server":"nginx/1.24.0"}
+```
+
+`role` is the direction of the packet the observation came from; the tuple is
+always in connection order. Unobserved fields are omitted rather than emitted
+empty. Bytes outside printable ASCII are escaped as `\uXXXX`, so the output is
+always valid JSON even when nDPI lifts raw non-UTF-8 bytes off the wire.
 
 The CMake build fetches nDPI from upstream git and links it **statically by
 default**, so the resulting binary is self-contained:

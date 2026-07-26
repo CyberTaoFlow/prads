@@ -1445,6 +1445,12 @@ int main(int argc, char *argv[])
         exit(0);
     }
     // we're done parsing configs - now initialize prads
+
+    /* PRADS_COMMUNITY_ID_SEED overrides whatever the config file said. */
+    if (community_id_seed_from_env(&config.community_id_seed) != 0)
+        elog("[!] PRADS_COMMUNITY_ID_SEED is not a valid 16-bit value, "
+             "keeping seed %u\n", config.community_id_seed);
+
     if(ISSET_CONFIG_SYSLOG(config)) {
         openlog("prads", LOG_PID | LOG_CONS, LOG_DAEMON);
     }
@@ -1467,6 +1473,12 @@ int main(int argc, char *argv[])
         rc = init_logging(LOG_FIFO, config.fifo, config.cflags);
         if(rc) perror("Logging to fifo failed!");
     }
+#ifdef HAVE_NDPI
+    if(config.ndpi_json) {
+        rc = init_logging(LOG_NDPI_JSON, config.ndpi_json, config.cflags);
+        if(rc) perror("Logging nDPI results to JSON failed!");
+    }
+#endif
     /* moved NOTE: cxtlog is inited in prads_initialize, after dropping privs */
     if(config.s_net){
        parse_nets(config.s_net, network);

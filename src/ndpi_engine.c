@@ -9,6 +9,7 @@
 #include "assets.h"
 #include "ndpi_engine.h"
 #include "sys_func.h"
+#include "output-plugins/log.h"
 
 extern globalconfig config;
 
@@ -16,9 +17,8 @@ extern globalconfig config;
 
 /* ---- internal helpers -------------------------------------------------- */
 
-/* Append nDPI risk flags as a comma-separated list.
- * Only security-relevant risks are surfaced (informational ones skipped). */
-static void append_risk_flags(bstring appl, ndpi_risk risk)
+/* Collect security-relevant nDPI risk flags (informational ones skipped). */
+static void collect_risk_flags(dpi_asset *d, ndpi_risk risk)
 {
     if (risk == 0)
         return;
@@ -44,19 +44,12 @@ static void append_risk_flags(bstring appl, ndpi_risk risk)
         NDPI_OBFUSCATED_TRAFFIC,
     };
 
-    int first = 1;
     for (size_t i = 0; i < sizeof(security_risks)/sizeof(security_risks[0]); i++) {
-        if (risk & (1ULL << security_risks[i])) {
-            if (first) {
-                bformata(appl, " {RISK:%s", ndpi_risk2str(security_risks[i]));
-                first = 0;
-            } else {
-                bformata(appl, ",%s", ndpi_risk2str(security_risks[i]));
-            }
-        }
+        if (d->n_risks >= DPI_MAX_RISKS)
+            break;
+        if (risk & (1ULL << security_risks[i]))
+            d->risks[d->n_risks++] = ndpi_risk2str(security_risks[i]);
     }
-    if (!first)
-        bformata(appl, "}");
 }
 
 static void ndpi_engine_surface_result(struct _globalconfig *conf,
@@ -78,26 +71,22 @@ static void ndpi_engine_surface_result(struct _globalconfig *conf,
     if (!name || !name[0])
         return;
 
-    /* Build ONE combined service entry with all available metadata.
+    /* Emit one structured record on the DPI stream.  Every field stays a
+     * discrete value here -- no packing into a single string -- so hostnames,
+     * user agents and certificate DNs keep their commas, colons and brackets
+     * without colliding with any delimiter.
      *
-     * We make a single update_asset_service() call per invocation.  The
-     * port-based dedup in assets.c uses a superset-replacement check so
-     * strings that grow with new metadata ("TLS" → "TLS (foo) [JA4:x]")
-     * replace their shorter predecessor immediately.
-     *
-     * Format examples:
-     *   "TLS (host.example.com) [TLSv1.3] [JA4:t12d18...] [cert:*.example.com/Let's Encrypt]"
-     *   "SSH [client:OpenSSH_9.7] [HASSH-c:abc123] [server:OpenSSH_9.0] [HASSH-s:def456]"
-     *   "HTTP (host.example.com) [Server:nginx/1.24] [UA:Mozilla/5.0...]"
-     *   "Kerberos [domain:CORP.LOCAL] [user:jsmith]"
-     */
-    bstring svc  = bfromcstr(name);
-    bstring appl = bfromcstr(name);
-    if (svc == NULL || appl == NULL) {
-        bdestroy(svc);
-        bdestroy(appl);
-        return;
-    }
+     * The record is joined to the native asset log through the flow's
+     * community ID, which log_dpi() reads off the connection. */
+    dpi_asset d;
+    char ver_buf[24];
+
+    memset(&d, 0, sizeof(d));
+    d.proto      = name;
+    d.category   = ndpi_category_get_name(mod, result.category);
+    d.confidence = ndpi_confidence_get_name(flow->confidence);
+    d.role       = pi->sc;
+    d.final      = (result.state >= NDPI_STATE_CLASSIFIED);
 
     int is_tls = (master == NDPI_PROTOCOL_TLS  || app == NDPI_PROTOCOL_TLS
                || master == NDPI_PROTOCOL_QUIC || app == NDPI_PROTOCOL_QUIC
@@ -105,99 +94,75 @@ static void ndpi_engine_surface_result(struct _globalconfig *conf,
     int is_http = (master == NDPI_PROTOCOL_HTTP || app == NDPI_PROTOCOL_HTTP);
     int is_ssh  = (master == NDPI_PROTOCOL_SSH  || app == NDPI_PROTOCOL_SSH);
 
-    /* ── Hostname (TLS SNI, HTTP Host, etc.) ── */
-    if (flow->host_server_name[0]) {
-        bformata(appl, " (%s)", (char *)flow->host_server_name);
-    }
+    /* Hostname (TLS SNI, HTTP Host, etc.) */
+    if (flow->host_server_name[0])
+        d.hostname = (const char *)flow->host_server_name;
 
-    /* ── TLS / QUIC / DTLS metadata ── */
+    /* TLS / QUIC / DTLS metadata */
     if (is_tls) {
-        /* TLS version */
         if (flow->protos.tls_quic.ssl_version) {
-            char ver_buf[24];
             u_int8_t unknown = 0;
             ndpi_ssl_version2str(ver_buf, sizeof(ver_buf),
                                  flow->protos.tls_quic.ssl_version, &unknown);
             if (!unknown)
-                bformata(appl, " [%s]", ver_buf);
+                d.tls_version = ver_buf;
         }
 
-        /* JA4 client fingerprint */
         if (flow->protos.tls_quic.ja4_client[0])
-            bformata(appl, " [JA4:%s]", flow->protos.tls_quic.ja4_client);
-
-        /* JA3 server fingerprint */
+            d.ja4_client = flow->protos.tls_quic.ja4_client;
         if (flow->protos.tls_quic.ja3_server[0])
-            bformata(appl, " [JA3s:%s]", flow->protos.tls_quic.ja3_server);
+            d.ja3_server = flow->protos.tls_quic.ja3_server;
 
-        /* Negotiated ALPN (h2, http/1.1, etc.) */
         if (flow->protos.tls_quic.negotiated_alpn != NULL
             && flow->protos.tls_quic.negotiated_alpn[0])
-            bformata(appl, " [ALPN:%s]", flow->protos.tls_quic.negotiated_alpn);
+            d.alpn = flow->protos.tls_quic.negotiated_alpn;
 
-        /* Certificate CN/SAN and issuer — compact "cert:CN/Issuer" */
         if (flow->protos.tls_quic.server_names != NULL
-            && flow->protos.tls_quic.server_names[0]) {
-            if (flow->protos.tls_quic.issuerDN != NULL
-                && flow->protos.tls_quic.issuerDN[0])
-                bformata(appl, " [cert:%s/%s]",
-                         flow->protos.tls_quic.server_names,
-                         flow->protos.tls_quic.issuerDN);
-            else
-                bformata(appl, " [cert:%s]",
-                         flow->protos.tls_quic.server_names);
-        }
+            && flow->protos.tls_quic.server_names[0])
+            d.cert_subject = flow->protos.tls_quic.server_names;
+        if (flow->protos.tls_quic.issuerDN != NULL
+            && flow->protos.tls_quic.issuerDN[0])
+            d.cert_issuer = flow->protos.tls_quic.issuerDN;
 
-        /* Cipher strength warning */
         if (flow->protos.tls_quic.server_unsafe_cipher == ndpi_cipher_weak)
-            bformata(appl, " [WEAK-CIPHER]");
+            d.cipher_safety = "weak";
         else if (flow->protos.tls_quic.server_unsafe_cipher == ndpi_cipher_insecure)
-            bformata(appl, " [INSECURE-CIPHER]");
+            d.cipher_safety = "insecure";
     }
 
-    /* ── SSH metadata ── */
+    /* SSH metadata */
     if (is_ssh) {
-        if (pi->sc == SC_CLIENT) {
-            if (flow->protos.ssh.client_signature[0])
-                bformata(appl, " [client:%s]", flow->protos.ssh.client_signature);
-            if (flow->protos.ssh.hassh_client[0])
-                bformata(appl, " [HASSH-c:%s]", flow->protos.ssh.hassh_client);
-        } else {
-            if (flow->protos.ssh.server_signature[0])
-                bformata(appl, " [server:%s]", flow->protos.ssh.server_signature);
-            if (flow->protos.ssh.hassh_server[0])
-                bformata(appl, " [HASSH-s:%s]", flow->protos.ssh.hassh_server);
-        }
+        if (flow->protos.ssh.client_signature[0])
+            d.ssh_client = flow->protos.ssh.client_signature;
+        if (flow->protos.ssh.server_signature[0])
+            d.ssh_server = flow->protos.ssh.server_signature;
+        if (flow->protos.ssh.hassh_client[0])
+            d.hassh_client = flow->protos.ssh.hassh_client;
+        if (flow->protos.ssh.hassh_server[0])
+            d.hassh_server = flow->protos.ssh.hassh_server;
     }
 
-    /* ── HTTP metadata ── */
+    /* HTTP metadata */
     if (is_http) {
         if (flow->http.server != NULL && flow->http.server[0])
-            bformata(appl, " [Server:%s]", flow->http.server);
-        if (flow->http.user_agent != NULL && pi->sc == SC_CLIENT) {
-            /* Truncate excessively long User-Agents */
-            char ua_buf[257];
-            snprintf(ua_buf, sizeof(ua_buf), "%s", flow->http.user_agent);
-            bformata(appl, " [UA:%s]", ua_buf);
-        }
+            d.http_server = flow->http.server;
+        if (flow->http.user_agent != NULL && flow->http.user_agent[0])
+            d.http_user_agent = flow->http.user_agent;
     }
 
-    /* ── Kerberos metadata ── */
+    /* Kerberos metadata */
     if (master == NDPI_PROTOCOL_KERBEROS || app == NDPI_PROTOCOL_KERBEROS) {
         if (flow->protos.kerberos.domain[0])
-            bformata(appl, " [domain:%s]", flow->protos.kerberos.domain);
+            d.krb_domain = flow->protos.kerberos.domain;
         if (flow->protos.kerberos.hostname[0])
-            bformata(appl, " [host:%s]", flow->protos.kerberos.hostname);
+            d.krb_hostname = flow->protos.kerberos.hostname;
         if (flow->protos.kerberos.username[0])
-            bformata(appl, " [user:%s]", flow->protos.kerberos.username);
+            d.krb_username = flow->protos.kerberos.username;
     }
 
-    /* ── Security risk flags ── */
-    append_risk_flags(appl, flow->risk);
+    collect_risk_flags(&d, flow->risk);
 
-    update_asset_service(pi, svc, appl);
-    bdestroy(svc);
-    bdestroy(appl);
+    log_dpi(&d, pi->cxt);
 }
 
 /* ---- public API -------------------------------------------------------- */
