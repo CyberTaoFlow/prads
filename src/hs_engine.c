@@ -91,6 +91,22 @@ int hs_on_match(unsigned int id, unsigned long long from,
  * This avoids thousands of individual hs_compile / hs_free_database
  * cycles that can fragment the heap with large signature libraries.
  * ------------------------------------------------------------------- */
+/*
+ * Signature patterns are compiled WITHOUT dot-matches-newline.
+ *
+ * The shipped signatures are line-oriented and use \r / \n as their own
+ * terminators, e.g. "User-Agent\x3a (.*)\r".  With DOTALL, the greedy (.*)
+ * runs straight past the end of the header line and swallows the headers that
+ * follow, so the captured value bleeds across the record boundary.  Upstream
+ * prads compiled with flags 0; DOTALL arrived with the Vectorscan port and
+ * silently changed those captures.
+ *
+ * Signatures that genuinely need '.' to mean "any byte" -- binary framing such
+ * as the TLS record patterns, where a length octet can legitimately be 0x0a --
+ * opt in per pattern with a leading (?s).  Both PCRE2 and Vectorscan honour
+ * that inline flag, which keeps the prefilter and the confirmation pass in
+ * agreement.
+ */
 hs_sigdb_t *hs_sigdb_compile(signature *siglist, const char *db_label)
 {
     signature *sig;
@@ -143,7 +159,7 @@ hs_sigdb_t *hs_sigdb_compile(signature *siglist, const char *db_label)
         int needs_cap = sig_needs_captures(sig);
 
         expressions[batch_count]  = pattern; /* points into bstring — valid for lifetime */
-        hs_flags_arr[batch_count] = HS_FLAG_DOTALL | HS_FLAG_SINGLEMATCH;
+        hs_flags_arr[batch_count] = HS_FLAG_SINGLEMATCH;
         hs_ids[batch_count]       = batch_count;
         sig_map[batch_count]      = sig;
         per_sig_fl[batch_count]   = needs_cap ? HS_SIG_CAPTURE : HS_SIG_NORMAL;
@@ -173,7 +189,7 @@ hs_sigdb_t *hs_sigdb_compile(signature *siglist, const char *db_label)
         for (uint32_t j = 0; j < batch_count; j++) {
             if (!active[j]) continue;
             expressions[hs_count]  = (const char *)bdata(sig_map[j]->regex_str);
-            hs_flags_arr[hs_count] = HS_FLAG_DOTALL | HS_FLAG_SINGLEMATCH;
+            hs_flags_arr[hs_count] = HS_FLAG_SINGLEMATCH;
             if (per_sig_fl[j] & HS_SIG_PREFILTER)
                 hs_flags_arr[hs_count] |= HS_FLAG_PREFILTER;
             hs_ids[hs_count]       = j;  /* maps back to original slot */
@@ -233,7 +249,7 @@ hs_sigdb_t *hs_sigdb_compile(signature *siglist, const char *db_label)
                     if (pat == NULL) continue;
                     s->re = pcre2_compile((PCRE2_SPTR)pat,
                                           PCRE2_ZERO_TERMINATED,
-                                          PCRE2_DOTALL,
+                                          0,
                                           &errcode, &errofs, NULL);
                     if (s->re != NULL) {
                         s->match_data = pcre2_match_data_create_from_pattern(
@@ -308,7 +324,7 @@ hs_sigdb_t *hs_sigdb_compile(signature *siglist, const char *db_label)
                 PCRE2_SIZE errofs;
                 s->re = pcre2_compile((PCRE2_SPTR)pat,
                                       PCRE2_ZERO_TERMINATED,
-                                      PCRE2_DOTALL,
+                                      0,
                                       &errcode, &errofs, NULL);
                 if (s->re != NULL) {
                     s->match_data = pcre2_match_data_create_from_pattern(
@@ -503,7 +519,9 @@ const char *hs_engine_version(void)
  * Serialized database cache
  * =================================================================== */
 
-#define HS_CACHE_MAGIC      "PRADS_HSDB_V1"
+/* V2: patterns are no longer compiled with DOTALL, so any database
+ * cached by an earlier build has different match semantics. */
+#define HS_CACHE_MAGIC      "PRADS_HSDB_V2"
 #define HS_CACHE_MAGIC_SIZE 16
 #define HS_CACHE_VER_SIZE   32
 
@@ -557,7 +575,7 @@ static void compile_pcre2_for_sig(signature *s)
     int errcode;
     PCRE2_SIZE errofs;
     s->re = pcre2_compile((PCRE2_SPTR)pat, PCRE2_ZERO_TERMINATED,
-                          PCRE2_DOTALL, &errcode, &errofs, NULL);
+                          0, &errcode, &errofs, NULL);
     if (s->re != NULL)
         s->match_data = pcre2_match_data_create_from_pattern(s->re, NULL);
 }

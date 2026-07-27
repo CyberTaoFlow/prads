@@ -20,6 +20,14 @@
 # surrounding /'s.  The signature should have one or two sets of ()'s
 # depending on the Version Info field. 
 #
+# '.' does NOT match a newline.  Signatures are line-oriented and use \r
+# and \n as their own terminators, so a greedy (.*) stops at the end of the
+# line instead of running on into the following headers.
+# Binary signatures that need '.' to mean "any byte" -- protocol framing
+# where a length octet may legitimately be 0x0a -- must opt in by starting
+# the expression with (?s), for example:
+#   ssl,v/TLS 1.0 Client Hello///,(?s)^\x16\x03\x01..\x01...\x03\x01
+#
 # Matching: The matching rutine starts with the first signature in this
 # file and ends with the last signature in this file. If a match is
 # found, no more signatures will be checked.
@@ -85,9 +93,9 @@ ssh,v/PuTTY/$2/Protocol $1/,SSH-([.\d]+)-PuTTY_(\S+)
 ####### SSH Section END ####################################################
 
 ####### TLS/SSL Section START ##############################################
-ssl,v/TLS 1.0 Client Hello///,^\x16\x03\x01..\x01...\x03\x01
-ssl,v/TLS 1.0 Client Key Exchange///,^\x16\x03\x01..\x10...\x14\x03\x01..
-ssl,v/SSL 2.0 Client Hello///,^..\x01\x03\x01..\0\0
+ssl,v/TLS 1.0 Client Hello///,(?s)^\x16\x03\x01..\x01...\x03\x01
+ssl,v/TLS 1.0 Client Key Exchange///,(?s)^\x16\x03\x01..\x10...\x14\x03\x01..
+ssl,v/SSL 2.0 Client Hello///,(?s)^..\x01\x03\x01..\0\0
 #ssl,v/OpenSSL///,^\x16\x03\0\0J\x02\0\0F\x03\0
 ####### TLS/SSL Section END ################################################
 

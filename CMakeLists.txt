@@ -227,6 +227,16 @@ if(PRADS_BUILD_TESTS)
         src/community_id.c)
     target_include_directories(test_community_id PRIVATE src/)
     add_test(NAME community_id COMMAND test_community_id)
+
+    # Signature compile-flag semantics.  A blanket DOTALL silently corrupts
+    # every line-oriented capture, so the invariant is asserted against both
+    # engines directly.
+    add_executable(test_sig_flags tests/test_sig_flags.c)
+    target_include_directories(test_sig_flags PRIVATE
+        src/ ${HS_INCLUDE_DIRS} ${PCRE2_INCLUDE_DIRS})
+    target_link_libraries(test_sig_flags PRIVATE
+        ${HS_LIBRARIES} ${PCRE2_LIBRARIES})
+    add_test(NAME sig_flags COMMAND test_sig_flags)
 endif()
 
 # -------------------------------------------------------------------

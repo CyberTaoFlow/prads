@@ -24,6 +24,14 @@
 # surrounding /'s.  The signature should have one or two sets of ()'s
 # depending on the Version Info field.
 #
+# '.' does NOT match a newline.  Signatures are line-oriented and use \r
+# and \n as their own terminators, so a greedy (.*) stops at the end of the
+# line instead of running on into the following headers.
+# Binary signatures that need '.' to mean "any byte" -- protocol framing
+# where a length octet may legitimately be 0x0a -- must opt in by starting
+# the expression with (?s), for example:
+#   ssl,v/Generic TLS 1.0 SSL///,(?s)^\x16\x03\x01..\x02\0\0.\x03\x01
+#
 ############################################################################
 
 # How can we best do this ?

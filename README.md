@@ -35,6 +35,32 @@ Vectorscan (Hyperscan) + PCRE2 hybrid:
 - Compiled Vectorscan databases are cached to disk and reloaded on startup,
   avoiding recompilation when signatures haven't changed
 
+### Signature Matching Semantics
+
+Service signatures compile with **dot-matches-newline off**. The shipped
+signatures are line-oriented and use `\r` / `\n` as their own terminators, so
+a greedy `(.*)` stops at the end of its line:
+
+```
+http,v/$1///,User-Agent\x3a (.*)\r
+```
+
+Binary signatures that need `.` to mean *any byte* — protocol framing where a
+length octet may legitimately be `0x0a` — opt in per pattern with a leading
+`(?s)`:
+
+```
+ssl,v/TLS 1.0 Client Hello///,(?s)^\x16\x03\x01..\x01...\x03\x01
+```
+
+Both PCRE2 (the confirmation pass) and Vectorscan (the prefilter) honour that
+inline flag, so the two stay in agreement.
+
+> The Vectorscan port compiled every pattern with `DOTALL`, which made
+> `(.*)` in the line-oriented signatures run past its header and swallow the
+> next one — a `User-Agent` capture would come out with the following
+> `Accept:` header glued onto it. Fixed, and asserted by `ctest`.
+
 ### Community ID Flow Correlation
 
 Every flow gets a [community ID](https://github.com/corelight/community-id-spec)

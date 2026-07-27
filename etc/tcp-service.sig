@@ -20,6 +20,14 @@
 # surrounding /'s.  The signature should have one or two sets of ()'s
 # depending on the Version Info field.
 #
+# '.' does NOT match a newline.  Signatures are line-oriented and use \r
+# and \n as their own terminators, so a greedy (.*) stops at the end of the
+# line instead of running on into the following headers.
+# Binary signatures that need '.' to mean "any byte" -- protocol framing
+# where a length octet may legitimately be 0x0a -- must opt in by starting
+# the expression with (?s), for example:
+#   ssl,v/Generic TLS 1.0 SSL///,(?s)^\x16\x03\x01..\x02\0\0.\x03\x01
+#
 # Matching: The matching rutine starts with the first signature in this
 # file and ends with the last signature in this file. If a match is
 # found, no more signatures will be checked.
@@ -87,7 +95,7 @@ http,v/Varnish/$1//,Via: ([\S]+)varnish[\r\n]
 #http,v/Unknown HTTP//$1/,^(HTTP/\d.\d)
 
 # SSL Signatures
-ssl,v/Generic TLS 1.0 SSL///,^\x16\x03\x01..\x02\0\0.\x03\x01
+ssl,v/Generic TLS 1.0 SSL///,(?s)^\x16\x03\x01..\x02\0\0.\x03\x01
 ssl,v/OpenSSL///,^\x16\x03\0\0J\x02\0\0F\x03\0
 
 # SMB Sigantures
@@ -135,7 +143,7 @@ ftp,v/FTP Generic//$1,220 ([\S]+) FTP Server Ready
 
 # Remote Access Systems
 vnc,v/VNC//Protocol $1/,RFB ([\S]+)\n
-rdp,v/Remote Desktop Protocol//Windows 2000 Server/,\x03\0\0\x0b\x06\xd0\0\0\x12.\0
+rdp,v/Remote Desktop Protocol//Windows 2000 Server/,(?s)\x03\0\0\x0b\x06\xd0\0\0\x12.\0
 rdp,v/Remote Desktop Protocol//Netmeeting Remote Assistance/,\x03\0\0\x17\x08\x02\0\0Z~\0\x0b\x05\x05@\x06\0\x08\x91J\0\x02X
 ica,v/Citrix ICA Protocol///,/7f/7fICA/00
 pcanywhere,v/PCAnywhere///,^\0X\x08\0\}\x08\r\n\0\.\x08.*\.\.\.\r\n
@@ -196,7 +204,7 @@ bit,v/Bittorrent///,^\x13BitTorrent\x20protocol
 razor,v/Razor///,sn\=[DNC]\x26srl\=
 
 # DNS Signatures
-dns,v/TCP DNS Server///,^[\x02-\xFF]...\x84\x80
+dns,v/TCP DNS Server///,(?s)^[\x02-\xFF]...\x84\x80
 
 # Munin
 munin,v/Munin Node/$1//, munin node at (.*)
