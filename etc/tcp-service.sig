@@ -146,7 +146,7 @@ vnc,v/VNC//Protocol $1/,RFB ([\S]+)\n
 rdp,v/Remote Desktop Protocol//Windows 2000 Server/,(?s)\x03\0\0\x0b\x06\xd0\0\0\x12.\0
 rdp,v/Remote Desktop Protocol//Netmeeting Remote Assistance/,\x03\0\0\x17\x08\x02\0\0Z~\0\x0b\x05\x05@\x06\0\x08\x91J\0\x02X
 ica,v/Citrix ICA Protocol///,/7f/7fICA/00
-pcanywhere,v/PCAnywhere///,^\0X\x08\0\}\x08\r\n\0\.\x08.*\.\.\.\r\n
+pcanywhere,v/PCAnywhere///,(?s)^\0X\x08\0\}\x08\r\n\0\.\x08.*\.\.\.\r\n
 
 # IRC
 irc,v/Dancer IRCD/$1//,running version dancer-ircd-([\S]+)
