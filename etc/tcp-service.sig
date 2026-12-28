@@ -116,9 +116,6 @@ cvsup,v/CVSup server///,CVSup server ready
 sql,v/MySQL/$1//,([3-6]\.[0-1]\.\d\d-\w.+)
 #sql,v/MySQL Server Greeting (1.0+latin1)/$1//,^...\x00\x0a([3-6]\.[0-1]\.\d\d).............\x08
 
-# Citrix ICA. Included signature wasn't hitting, this seems to fix it.
-#ica,v/Citrix ICA Protocol///,\x7f\x7ICA\x00
-
 
 # FTP Signatures
 ftp,v/Microsoft FTP Server/$1//,Microsoft FTP Service \(Version ([\S]+)\).
@@ -145,7 +142,7 @@ ftp,v/FTP Generic//$1,220 ([\S]+) FTP Server Ready
 vnc,v/VNC//Protocol $1/,RFB ([\S]+)\n
 rdp,v/Remote Desktop Protocol//Windows 2000 Server/,(?s)\x03\0\0\x0b\x06\xd0\0\0\x12.\0
 rdp,v/Remote Desktop Protocol//Netmeeting Remote Assistance/,\x03\0\0\x17\x08\x02\0\0Z~\0\x0b\x05\x05@\x06\0\x08\x91J\0\x02X
-ica,v/Citrix ICA Protocol///,/7f/7fICA/00
+ica,v/Citrix ICA Protocol///,^\x7f\x7fICA\0
 pcanywhere,v/PCAnywhere///,(?s)^\0X\x08\0\}\x08\r\n\0\.\x08.*\.\.\.\r\n
 
 # IRC
