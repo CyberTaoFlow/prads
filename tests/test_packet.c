@@ -1,0 +1,432 @@
+/*
+ * Packet bounds: what counts as payload, and that nothing outside the captured
+ * bytes is ever read.
+ *
+ * Every frame ends exactly at a PROT_NONE page, so reading one byte too many
+ * is a crash, with or without a sanitizer.
+ */
+
+#undef main                     /* renamed in the prads sources, not here */
+
+#include "prads.h"
+#include "config.h"
+#include "sys_func.h"
+#include "hs_engine.h"
+#include "servicefp/servicefp.h"
+#include "output-plugins/log.h"
+#ifdef HAVE_NDPI
+#include "ndpi_engine.h"
+#endif
+#include <sys/mman.h>
+
+extern globalconfig config;
+extern fmask network[];
+extern int n_outputs;
+extern output_plugin *log_output[];
+
+void got_packet(u_char *, const struct pcap_pkthdr *, const u_char *);
+void parse_nets(const char *s_net, fmask *network);
+void set_pkt_end_ptr(packetinfo *pi);
+void prepare_eth(packetinfo *pi);
+void check_vlan(packetinfo *pi);
+int prepare_ip4(packetinfo *pi);
+int prepare_ip6(packetinfo *pi);
+int prepare_tcp(packetinfo *pi);
+int prepare_udp(packetinfo *pi);
+
+static int failures;
+#define CHECK(cond, name) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s: %s (line %d)\n", (name), #cond, __LINE__); \
+        failures++; \
+    } } while (0)
+
+/* ---- guarded frames --------------------------------------------------- */
+
+#define AREA 16384
+static uint8_t *area;
+
+static void setup_area(void)
+{
+    long pg = sysconf(_SC_PAGESIZE);
+    size_t map = (AREA + pg - 1) / pg * pg;
+    uint8_t *m = mmap(NULL, map + pg, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED || mprotect(m + map, pg, PROT_NONE) != 0) {
+        perror("guard page");
+        exit(2);
+    }
+    area = m + map - AREA;
+}
+
+typedef struct { uint8_t b[4096]; size_t n; } frame;
+
+/* Capture the first cap bytes of f, hard against the guard page. */
+static const uint8_t *capture(const frame *f, size_t cap, struct pcap_pkthdr *h)
+{
+    memset(h, 0, sizeof(*h));
+    h->ts.tv_sec = 1700000000;
+    h->caplen = cap;
+    h->len = f->n;
+    return memcpy(area + AREA - cap, f->b, cap);
+}
+
+static void feed(const frame *f, size_t cap)
+{
+    struct pcap_pkthdr h;
+    const uint8_t *p = capture(f, cap, &h);
+    got_packet(NULL, &h, p);
+}
+
+/* ---- frame construction, innermost layer first ------------------------ */
+
+static void push(frame *f, const void *hdr, size_t n)
+{
+    memmove(f->b + n, f->b, f->n);
+    memcpy(f->b, hdr, n);
+    f->n += n;
+}
+
+static frame data(const void *d, size_t n)
+{
+    frame f = { .n = n };
+    memcpy(f.b, d, n);
+    return f;
+}
+
+static frame tcp(frame f, int sp, int dp, int flags, const char *opts, int optlen)
+{
+    uint8_t h[60] = { sp >> 8, sp, dp >> 8, dp, 0,0,0,1, 0,0,0,1,
+                      (5 + optlen / 4) << 4, flags, 0x20, 0 };
+    memcpy(h + 20, opts, optlen);
+    push(&f, h, 20 + optlen);
+    return f;
+}
+
+static frame udp(frame f, int sp, int dp)
+{
+    size_t n = f.n + 8;
+    uint8_t h[8] = { sp >> 8, sp, dp >> 8, dp, n >> 8, n };
+    push(&f, h, 8);
+    return f;
+}
+
+/* Hosts are 10.0.0.x and fd00::x. */
+static frame ip4(frame f, int proto, int src, int dst)
+{
+    size_t n = f.n + 20;
+    uint8_t h[20] = { 0x45, 0, n >> 8, n, 0,1, 0,0, 64, proto, 0,0,
+                      10,0,0,src, 10,0,0,dst };
+    push(&f, h, 20);
+    return f;
+}
+
+static frame ip6(frame f, int proto, int src, int dst)
+{
+    uint8_t h[40] = { 0x60,0,0,0, f.n >> 8, f.n, proto, 64 };
+    h[8] = h[24] = 0xfd; h[23] = src; h[39] = dst;
+    push(&f, h, 40);
+    return f;
+}
+
+static frame eth(frame f, int type)
+{
+    uint8_t h[14] = { 2,0,0,0,0,2, 2,0,0,0,0,1, type >> 8, type };
+    push(&f, h, 14);
+    return f;
+}
+
+static frame vlan(frame f, int type)
+{
+    uint8_t h[4] = { 0, 42, type >> 8, type };
+    push(&f, h, 4);
+    return eth(f, ETHERNET_TYPE_8021Q);
+}
+
+static frame trailer(frame f, const void *d, size_t n)
+{
+    memcpy(f.b + f.n, d, n);
+    f.n += n;
+    return f;
+}
+
+#define NONE  data("", 0)
+#define SSH   "SSH-2.0-OpenSSH_9.9\r\n"
+#define SSHD  data(SSH, sizeof(SSH) - 1)
+#define SYNOPTS "\x02\x04\x05\xb4\x04\x02\x08\x0a\0\0\0\1\0\0\0\0\x01\x03\x03\x07"
+
+/* ---- what prads reports ----------------------------------------------- */
+
+static char seen[256];
+
+static void rec_service(output_plugin *p, asset *a, serv_asset *s, connection *c)
+{
+    (void)p; (void)a; (void)c;
+    snprintf(seen + strlen(seen), sizeof(seen) - strlen(seen), "%s:%s;",
+             bdata(s->service), bdata(s->application));
+}
+static output_plugin recorder = { .service = rec_service };
+
+/* ---- payload pointer and length --------------------------------------- */
+
+/* Which layer turned the packet down */
+enum { OK = 0, BAD_L4 = -1, BAD_IP = -2, NOT_IP = -3 };
+
+static packetinfo prep(const frame *f, size_t cap, int *rc)
+{
+    static struct pcap_pkthdr h;
+    packetinfo pi;
+    int proto;
+
+    memset(&pi, 0, sizeof(pi));
+    pi.packet = capture(f, cap, &h);
+    pi.pheader = &h;
+    set_pkt_end_ptr(&pi);
+    prepare_eth(&pi);
+    check_vlan(&pi);
+    *rc = BAD_IP;
+    if (pi.eth_type == ETHERNET_TYPE_IP) {
+        if (prepare_ip4(&pi) != 0) return pi;
+        proto = pi.ip4->ip_p;
+    } else if (pi.eth_type == ETHERNET_TYPE_IPV6) {
+        if (prepare_ip6(&pi) != 0) return pi;
+        proto = pi.ip6->next;
+    } else {
+        *rc = NOT_IP;
+        return pi;
+    }
+    *rc = proto == IP_PROTO_TCP ? prepare_tcp(&pi) : prepare_udp(&pi);
+    return pi;
+}
+
+static void expect(const char *name, frame f, size_t cap, int want_rc,
+                   const char *want, size_t n)
+{
+    int rc;
+    packetinfo pi = prep(&f, cap, &rc);
+    CHECK(rc == want_rc, name);
+    if (rc != OK || want_rc != OK)
+        return;
+    CHECK(pi.plen == n, name);
+    if (pi.plen == n)
+        CHECK(memcmp(pi.payload, want, n) == 0, name);
+}
+static void whole(const char *name, frame f, int want_rc, const char *want, size_t n)
+{
+    expect(name, f, f.n, want_rc, want, n);
+}
+
+static void test_lengths(void)
+{
+    frame f;
+
+    whole("tcp4", eth(ip4(tcp(data("abc", 3), 1, 2, 0x18, "", 0), 6, 1, 2), 0x0800), OK, "abc", 3);
+    whole("tcp4 options", eth(ip4(tcp(data("abc", 3), 1, 2, 0x18, SYNOPTS, 20), 6, 1, 2), 0x0800), OK, "abc", 3);
+    whole("udp4", eth(ip4(udp(data("abc", 3), 1, 2), 17, 1, 2), 0x0800), OK, "abc", 3);
+    whole("tcp6", eth(ip6(tcp(data("abc", 3), 1, 2, 0x18, "", 0), 6, 1, 2), 0x86dd), OK, "abc", 3);
+    whole("udp6", eth(ip6(udp(data("abc", 3), 1, 2), 17, 1, 2), 0x86dd), OK, "abc", 3);
+    whole("vlan", vlan(ip4(udp(data("abc", 3), 1, 2), 17, 1, 2), 0x0800), OK, "abc", 3);
+
+    /* Frame bytes after the IP packet are not payload. */
+    whole("padded ack", trailer(eth(ip4(tcp(NONE, 1, 2, 0x10, "", 0), 6, 1, 2), 0x0800), "\0\0\0\0\0\0", 6), OK, "", 0);
+    whole("trailer4", trailer(eth(ip4(udp(data("abc", 3), 1, 2), 17, 1, 2), 0x0800), SSH, 21), OK, "abc", 3);
+    whole("trailer6", trailer(eth(ip6(udp(data("abc", 3), 1, 2), 17, 1, 2), 0x86dd), SSH, 21), OK, "abc", 3);
+
+    /* Cut short by the snap length: what was captured, no more. */
+    f = eth(ip4(udp(SSHD, 1, 2), 17, 1, 2), 0x0800);
+    expect("snapped", f, f.n - 14, OK, SSH, 7);
+
+    /* No length claimed (TSO, jumbogram): go by the capture. */
+    f = eth(ip4(tcp(SSHD, 1, 2, 0x18, "", 0), 6, 1, 2), 0x0800);
+    f.b[16] = f.b[17] = 0;
+    whole("tso4", f, OK, SSH, 21);
+    f = eth(ip6(tcp(SSHD, 1, 2, 0x18, "", 0), 6, 1, 2), 0x86dd);
+    f.b[18] = f.b[19] = 0;
+    whole("tso6", f, OK, SSH, 21);
+
+    /* Larger than SNAPLENGTH, as when reading a file or with GRO. */
+    f = eth(ip4(udp(NONE, 1, 2), 17, 1, 2), 0x0800);
+    memset(f.b + f.n, 'x', 3000);
+    f.b[16] = 3028 >> 8; f.b[17] = 3028 & 0xff;
+    f.n += 3000;
+    whole("large", f, OK, (const char *)f.b + 42, 3000);
+
+    /* TCP header length beyond the packet, or impossibly short: no payload,
+     * but the ports are good and the packet is still tracked. */
+    f = eth(ip4(tcp(SSHD, 1, 2, 0x18, "", 0), 6, 1, 2), 0x0800);
+    f.b[14 + 20 + 12] = 0xf0;
+    whole("tcp offset 15", f, OK, "", 0);
+    f.b[14 + 20 + 12] = 0x40;
+    whole("tcp offset 4", f, OK, "", 0);
+
+    /* Headers that are malformed or missing: dropped. */
+    whole("no udp header", eth(ip4(NONE, 17, 1, 2), 0x0800), BAD_L4, "", 0);
+    whole("short udp header", eth(ip4(data("1234567", 7), 17, 1, 2), 0x0800), BAD_L4, "", 0);
+    whole("short tcp header", eth(ip6(data("1234567890123456789", 19), 6, 1, 2), 0x86dd), BAD_L4, "", 0);
+    f = eth(ip4(udp(SSHD, 1, 2), 17, 1, 2), 0x0800);
+    f.b[14] = 0x44;
+    whole("ihl 4", f, BAD_IP, "", 0);
+    f.b[14] = 0x4f;
+    whole("ihl 15", f, BAD_IP, "", 0);
+    f.b[17] = 100;              /* room for the options, but not captured */
+    whole("ip options cut off", f, BAD_IP, "", 0);
+    f.b[14] = 0x45; f.b[16] = 0; f.b[17] = 19;
+    whole("total length 19", f, BAD_IP, "", 0);
+}
+
+/* ---- through got_packet() --------------------------------------------- */
+
+/* A fresh flow each time: identification stops once a service is known. */
+static const char *exchange(frame (*wrap)(frame, int, int), frame reply)
+{
+    static int port = 20000;
+    frame f;
+
+    port++;
+    seen[0] = '\0';
+    f = wrap(tcp(NONE, port, 22, 0x02, SYNOPTS, 20), 1, 2);  feed(&f, f.n);
+    f = wrap(tcp(NONE, 22, port, 0x12, SYNOPTS, 20), 2, 1);  feed(&f, f.n);
+    f = wrap(tcp(NONE, port, 22, 0x10, "", 0), 1, 2);        feed(&f, f.n);
+    seen[0] = '\0';
+    reply = tcp(reply, 22, port, 0x18, "", 0);
+    f = wrap(reply, 2, 1);
+    feed(&f, f.n);
+    return seen;
+}
+
+static frame plain(frame f, int s, int d) { return eth(ip4(f, 6, s, d), 0x0800); }
+static frame leaky(frame f, int s, int d)
+{
+    return trailer(eth(ip4(f, 6, s + 10, d + 10), 0x0800), SSH, sizeof(SSH) - 1);
+}
+static frame sixin4(frame f, int s, int d)
+{
+    return eth(ip4(ip6(f, 6, s, d), IP_PROTO_IP6, s, d), 0x0800);
+}
+/* The trailer sits inside the outer packet but outside the inner one. */
+static frame leaky_tunnel(frame f, int s, int d)
+{
+    f = trailer(ip6(f, 6, s + 10, d + 10), SSH, sizeof(SSH) - 1);
+    return eth(ip4(f, IP_PROTO_IP6, s, d), 0x0800);
+}
+
+static void test_detection(void)
+{
+    CHECK(strstr(exchange(plain, SSHD), "ssh:OpenSSH 9.9"), "ssh");
+    CHECK(strstr(exchange(sixin4, SSHD), "ssh:OpenSSH 9.9"), "ssh in 6in4");
+    CHECK(!strstr(exchange(leaky, NONE), "ssh:"), "ssh in frame trailer");
+    CHECK(!strstr(exchange(leaky_tunnel, NONE), "ssh:"), "ssh in tunnel trailer");
+}
+
+static size_t samples(frame *out)
+{
+    static const char dns[] = "\x12\x34\x81\x80\0\1\0\0\0\0\0\0\1a\0\0\1\0\1";
+    static uint8_t dhcp[260] = { 1, 1, 6 };
+    frame q = data(dns, sizeof(dns) - 1);
+    size_t n = 0;
+
+    memcpy(dhcp + 236, "\x63\x82\x53\x63\x35\1\1\x37\3\1\3\6\x0c\2hi\xff", 17);
+    out[n++] = eth(ip4(tcp(NONE, 30000, 80, 0x02, SYNOPTS, 20), 6, 1, 2), 0x0800);
+    out[n++] = eth(ip4(tcp(SSHD, 22, 30001, 0x18, "\1\1\x08\x0a\0\0\0\1\0\0\0\1", 12), 6, 2, 1), 0x0800);
+    out[n++] = eth(ip6(tcp(SSHD, 22, 30002, 0x18, "\1\1\x08\x0a\0\0\0\1\0\0\0\1", 12), 6, 2, 1), 0x86dd);
+    out[n++] = eth(ip4(udp(q, 53, 30003), 17, 2, 1), 0x0800);
+    out[n++] = eth(ip6(udp(q, 53, 30004), 17, 2, 1), 0x86dd);
+    out[n++] = vlan(ip4(udp(q, 53, 30005), 17, 2, 1), 0x0800);
+    out[n++] = eth(ip4(udp(data(dhcp, 253), 68, 67), 17, 1, 2), 0x0800);
+    out[n++] = eth(ip4(data("\x08\0\0\0\0\1\0\1abcdefgh", 16), 1, 1, 2), 0x0800);
+    out[n++] = eth(ip6(data("\x80\0\0\0\0\1\0\1abcdefgh", 16), 58, 1, 2), 0x86dd);
+    out[n++] = eth(ip4(ip6(udp(q, 53, 30006), 17, 2, 1), IP_PROTO_IP6, 2, 1), 0x0800);
+    out[n++] = eth(ip4(ip4(tcp(SSHD, 22, 30007, 0x18, "", 0), 6, 2, 1), IP_PROTO_IP4, 2, 1), 0x0800);
+    out[n++] = eth(ip6(ip6(udp(q, 53, 30008), 17, 2, 1), IP_PROTO_IP6, 2, 1), 0x86dd);
+    return n;
+}
+
+/* xorshift32, fixed seed: failures must be reproducible */
+static uint32_t rnd(void)
+{
+    static uint32_t r = 0x9e3779b9u;
+    r ^= r << 13;
+    r ^= r >> 17;
+    r ^= r << 5;
+    return r;
+}
+
+/* GRE has over-reads of its own, in parse_gre(), that this does not cover. */
+static int is_gre(const frame *f)
+{
+    size_t i;
+    for (i = 14; i < 80 && i < f->n; i++)
+        if (f->b[i] == IP_PROTO_GRE) return 1;
+    return 0;
+}
+
+static void test_overreads(void)
+{
+    static frame s[16];
+    size_t count = samples(s), i, cap;
+    int it, k;
+
+    /* Every sample, cut off at every length. */
+    for (i = 0; i < count; i++)
+        for (cap = 0; cap <= s[i].n; cap++) {
+            feed(&s[i], cap);
+            feed(&s[i], cap);   /* again, now as a known connection */
+        }
+
+    /* Damaged headers, whole and cut off. */
+    for (it = 0; it < 30000; it++) {
+        frame f = s[rnd() % count];
+        size_t span = f.n - 14 < 80 ? f.n - 14 : 80;
+        for (k = rnd() % 4; k >= 0; k--)
+            f.b[14 + rnd() % span] = (rnd() & 1) ? rnd() : (rnd() & 1) ? 0xff : 0;
+        if (is_gre(&f))
+            continue;
+        feed(&f, (rnd() & 1) ? f.n : rnd() % (f.n + 1));
+    }
+}
+
+static void init_prads(void)
+{
+    static char tcps[] = PRADS_ETC "tcp-service.sig";
+    static char tcpc[] = PRADS_ETC "tcp-clients.sig";
+    static char udps[] = PRADS_ETC "udp-service.sig";
+
+    set_default_config_options(&config);
+    config.ctf |= CO_ACK | CO_ICMP | CO_UDP | CO_DHCP;
+    parse_nets("0.0.0.0/0,::/0", network);
+    if (load_servicefp_file(tcps, &config.sig_serv_tcp, 0) ||
+        load_servicefp_file(tcpc, &config.sig_client_tcp, 0) ||
+        load_servicefp_file(udps, &config.sig_serv_udp, 0)) {
+        fprintf(stderr, "cannot load signatures from " PRADS_ETC "\n");
+        exit(2);
+    }
+    config.hs_serv_tcp = hs_sigdb_compile(config.sig_serv_tcp, "serv_tcp");
+    config.hs_client_tcp = hs_sigdb_compile(config.sig_client_tcp, "client_tcp");
+    config.hs_serv_udp = hs_sigdb_compile(config.sig_serv_udp, "serv_udp");
+#ifdef HAVE_NDPI
+    if (ndpi_engine_init(&config) != 0) {
+        fprintf(stderr, "cannot initialize nDPI\n");
+        exit(2);
+    }
+#endif
+    log_output[0] = &recorder;
+    n_outputs = 1;
+}
+
+int main(void)
+{
+    alarm(120);                 /* a hang must fail the test */
+    setup_area();
+    /* The fingerprinters print each match */
+    if (freopen("/dev/null", "w", stdout) == NULL) return 2;
+    init_prads();
+    test_lengths();
+    test_detection();
+    test_overreads();
+    if (failures) {
+        fprintf(stderr, "%d packet check(s) failed\n", failures);
+        return 1;
+    }
+    fprintf(stderr, "packet: all checks passed\n");
+    return 0;
+}

@@ -244,6 +244,27 @@ if(PRADS_BUILD_TESTS)
     target_include_directories(test_dhcp PRIVATE
         src/ ${HS_INCLUDE_DIRS} ${PCRE2_INCLUDE_DIRS})
     add_test(NAME dhcp COMMAND test_dhcp)
+
+    # Packet bounds, from the Ethernet header to the payload handed to the
+    # signature engines and nDPI.  Drives the real got_packet(), so it is all
+    # of prads with main() renamed out of the way.
+    add_executable(test_packet tests/test_packet.c ${PRADS_SOURCES})
+    target_compile_definitions(test_packet PRIVATE
+        main=prads_main RELEASE="test"
+        PRADS_ETC="${CMAKE_CURRENT_SOURCE_DIR}/etc/")
+    target_include_directories(test_packet PRIVATE
+        src/ ${PCAP_INCLUDE_DIR} ${HS_INCLUDE_DIRS} ${PCRE2_INCLUDE_DIRS})
+    target_link_libraries(test_packet PRIVATE
+        ${PCAP_LIBRARY} ${HS_LIBRARIES} ${PCRE2_LIBRARIES} ${RESOLV_LIBRARY}
+        stdc++ m)
+    if(PRADS_ENABLE_NDPI)
+        target_compile_definitions(test_packet PRIVATE HAVE_NDPI)
+        target_link_libraries(test_packet PRIVATE prads::ndpi)
+        if(PRADS_NDPI_EXTERNAL_TARGET)
+            add_dependencies(test_packet ${PRADS_NDPI_EXTERNAL_TARGET})
+        endif()
+    endif()
+    add_test(NAME packet COMMAND test_packet)
 endif()
 
 # -------------------------------------------------------------------

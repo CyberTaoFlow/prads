@@ -266,13 +266,16 @@ void ndpi_engine_process_packet(struct _globalconfig *conf, packetinfo *pi)
 
     /* L3 pointer — use pi->ip4/ip6 directly (inherits VLAN correction) */
     const uint8_t *l3_ptr;
-    uint16_t l3_len;
+    size_t l3_len;
     if (pi->af == AF_INET) {
         l3_ptr = (const uint8_t *)pi->ip4;
     } else {
         l3_ptr = (const uint8_t *)pi->ip6;
     }
-    l3_len = (uint16_t)(pi->pheader->caplen - pi->eth_hlen);
+    /* To the end of this IP packet; caplen would count what surrounds it. */
+    l3_len = pi->end_ptr - l3_ptr;
+    if (l3_len > UINT16_MAX)
+        l3_len = UINT16_MAX;
 
     /* Timestamp in milliseconds */
     uint64_t ts_ms = (uint64_t)pi->pheader->ts.tv_sec * 1000ULL

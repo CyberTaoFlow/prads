@@ -1051,6 +1051,9 @@ static inline uint32_t parse_tcpopt(const uint8_t *opt_ptr, int32_t ilen, const 
     uint32_t tstamp = 0;
 
     while (ilen > 0) {
+        // * Whoops, we're past end_ptr 
+        if (opt_ptr >= end_ptr)
+            goto borken;
         ilen--;
 
         // * let the phun begin... 
@@ -1140,11 +1143,6 @@ borken:
         ocnt++;
         if (ocnt >= MAXOPT - 1)
             goto borken;
-
-        // * Whoops, we're past end_ptr 
-        if (ilen > 0)
-            if (opt_ptr >= end_ptr)
-                goto borken;
     }
 
 end_parsing:

@@ -77,13 +77,13 @@ bstring UNKNOWN = & tUNKNOWN;
 static void usage();
 void check_vlan (packetinfo *pi);
 void prepare_eth (packetinfo *pi);
-void prepare_ip4 (packetinfo *pi);
+int  prepare_ip4 (packetinfo *pi);
 void prepare_ip4ip (packetinfo *pi);
-void prepare_ip6 (packetinfo *pi);
+int  prepare_ip6 (packetinfo *pi);
 void prepare_ip6ip (packetinfo *pi);
-void prepare_tcp (packetinfo *pi);
-void prepare_udp (packetinfo *pi);
-void prepare_icmp (packetinfo *pi);
+int  prepare_tcp (packetinfo *pi);
+int  prepare_udp (packetinfo *pi);
+int  prepare_icmp (packetinfo *pi);
 void prepare_gre (packetinfo *pi);
 void prepare_greip (packetinfo *pi);
 void prepare_other (packetinfo *pi);
@@ -126,12 +126,12 @@ void got_packet(u_char * useless, const struct pcap_pkthdr *pheader,
     parse_eth(pi);
 
     if (pi->eth_type == ETHERNET_TYPE_IP) {
-        prepare_ip4(pi);
-        parse_ip4(pi);
+        if (prepare_ip4(pi) == 0)
+            parse_ip4(pi);
         goto packet_end;
     } else if (pi->eth_type == ETHERNET_TYPE_IPV6) {
-        prepare_ip6(pi);
-        parse_ip6(pi);
+        if (prepare_ip6(pi) == 0)
+            parse_ip6(pi);
         goto packet_end;
     } else if (pi->eth_type == ETHERNET_TYPE_ARP) {
         parse_arp(pi);
@@ -316,6 +316,10 @@ void parse_eth (packetinfo *pi)
 void check_vlan (packetinfo *pi)
 {
     if (pi->eth_type == ETHERNET_TYPE_8021Q) {
+        if (pi->packet + ETHERNET_8021Q_HEADER_LEN > pi->end_ptr) {
+            pi->eth_type = 0;
+            return;
+        }
         vlog(0x3, "[*] ETHERNET TYPE 8021Q\n");
         config.pr_s.vlan_recv++;
         pi->vlan = pi->eth_hdr->eth_8_vid;
@@ -326,6 +330,10 @@ void check_vlan (packetinfo *pi)
     } else if (pi->eth_type ==
                (ETHERNET_TYPE_802Q1MT | ETHERNET_TYPE_802Q1MT2 |
                 ETHERNET_TYPE_802Q1MT3 | ETHERNET_TYPE_8021AD)) {
+        if (pi->packet + ETHERNET_802Q1MT_HEADER_LEN > pi->end_ptr) {
+            pi->eth_type = 0;
+            return;
+        }
         vlog(0x3, "[*] ETHERNET TYPE 802Q1MT\n");
         pi->mvlan = pi->eth_hdr->eth_82_mvid;
         pi->eth_type = ntohs(pi->eth_hdr->eth_82_ip_type);
@@ -334,36 +342,75 @@ void check_vlan (packetinfo *pi)
     return;
 }
 
-void prepare_ip4 (packetinfo *pi)
+/* Are n bytes at p within the packet? */
+static int have_bytes (const packetinfo *pi, const void *p, size_t n)
 {
+    const uint8_t *b = p;
+    return b <= pi->end_ptr && (size_t)(pi->end_ptr - b) >= n;
+}
+
+/*
+ * Check the IP packet at l3 and pull pi->end_ptr in to where it ends.
+ *
+ * What follows it in the frame (Ethernet padding, a trailer, the rest of an
+ * outer packet) is not payload.  end_ptr only ever moves inwards, so a claimed
+ * length beyond the captured bytes changes nothing.
+ *
+ * total is the claimed length including the hlen byte header, or 0 if there is
+ * none to go by: segmentation offload and jumbograms both leave it unset.
+ */
+static int bound_ip (packetinfo *pi, const uint8_t *l3, uint32_t hlen, uint32_t total)
+{
+    if (!have_bytes(pi, l3, hlen))
+        return -1;
+    if (total == 0)
+        total = pi->end_ptr - l3;
+    else if (total < hlen)
+        return -1;
+
+    pi->packet_bytes = total - hlen;
+    if (have_bytes(pi, l3, total))
+        pi->end_ptr = l3 + total;
+    return 0;
+}
+
+/* The prepare_ functions below return -1, before the packet is tracked, if its
+ * headers are malformed or were not captured in full. */
+
+int prepare_ip4 (packetinfo *pi)
+{
+    const uint8_t *l3 = pi->packet + pi->eth_hlen;
+
     config.pr_s.ip4_recv++;
     pi->af = AF_INET;
-    pi->ip4 = (ip4_header *) (pi->packet + pi->eth_hlen);
-    pi->packet_bytes = (ntohs(pi->ip4->ip_len) - (IP_HL(pi->ip4) * 4));
-    
+    if (!have_bytes(pi, l3, IP4_HEADER_LEN))
+        return -1;
+    pi->ip4 = (ip4_header *) l3;
+    if (IP_HL(pi->ip4) * 4 < IP4_HEADER_LEN)
+        return -1;
+    if (bound_ip(pi, l3, IP_HL(pi->ip4) * 4, ntohs(pi->ip4->ip_len)) != 0)
+        return -1;
+
     pi->our = filter_packet(pi->af, &PI_IP4SRC(pi));
     vlog(0x3, "Got %s IPv4 Packet...\n", (pi->our?"our":"foregin"));
-    return;
+    return 0;
 }
 
 void parse_ip4 (packetinfo *pi)
 {
     switch (pi->ip4->ip_p) {
         case IP_PROTO_TCP:
-            prepare_tcp(pi);
-            if (!pi->our)
+            if (prepare_tcp(pi) != 0 || !pi->our)
                 break;
             parse_tcp(pi);
             break;
         case IP_PROTO_UDP:
-            prepare_udp(pi);
-            if (!pi->our)
+            if (prepare_udp(pi) != 0 || !pi->our)
                 break;
             parse_udp(pi);
             break;
         case IP_PROTO_ICMP:
-            prepare_icmp(pi);
-            if (!pi->our)
+            if (prepare_icmp(pi) != 0 || !pi->our)
                 break;
             parse_icmp(pi);
             break;
@@ -521,12 +568,12 @@ void prepare_ip6ip (packetinfo *pi)
     pipi.packet = (pi->packet + pi->eth_hlen + IP6_HEADER_LEN);
     pipi.end_ptr = pi->end_ptr;
     if (pi->ip6->next == IP_PROTO_IP4) {
-        prepare_ip4(&pipi);
-        parse_ip4(&pipi);
+        if (prepare_ip4(&pipi) == 0)
+            parse_ip4(&pipi);
         return;
     } else {
-        prepare_ip6(&pipi);
-        parse_ip6(&pipi);
+        if (prepare_ip6(&pipi) == 0)
+            parse_ip6(&pipi);
         return;
     }
 }
@@ -539,12 +586,12 @@ void prepare_greip (packetinfo *pi)
     pipi.packet = (pi->packet + pi->eth_hlen + pi->gre_hlen);
     pipi.end_ptr = pi->end_ptr;
     if (GRE_GET_PROTO(pi->greh) == IP_PROTO_IP4) {
-        prepare_ip4(&pipi);
-        parse_ip4(&pipi);
+        if (prepare_ip4(&pipi) == 0)
+            parse_ip4(&pipi);
         return;
     } else if (GRE_GET_PROTO(pi->greh) == IP_PROTO_IP6) {
-        prepare_ip6(&pipi);
-        parse_ip6(&pipi);
+        if (prepare_ip6(&pipi) == 0)
+            parse_ip6(&pipi);
         return;
     } else {
         /* Not more implemented atm */
@@ -562,48 +609,53 @@ void prepare_ip4ip (packetinfo *pi)
     pipi.packet = (pi->packet + pi->eth_hlen + (IP_HL(pi->ip4) * 4));
     pipi.end_ptr = pi->end_ptr;
     if (pi->ip4->ip_p == IP_PROTO_IP4) {
-        prepare_ip4(&pipi);
-        parse_ip4(&pipi);
+        if (prepare_ip4(&pipi) == 0)
+            parse_ip4(&pipi);
         return;
     } else {
-        prepare_ip6(&pipi);
-        parse_ip6(&pipi);
+        if (prepare_ip6(&pipi) == 0)
+            parse_ip6(&pipi);
         return;
     }
 }
 
-void prepare_ip6 (packetinfo *pi)
+int prepare_ip6 (packetinfo *pi)
 {
+    const uint8_t *l3 = pi->packet + pi->eth_hlen;
+    uint32_t len;
+
     config.pr_s.ip6_recv++;
     pi->af = AF_INET6;
-    pi->ip6 = (ip6_header *) (pi->packet + pi->eth_hlen);
-    pi->packet_bytes = ntohs(pi->ip6->len);
+    if (!have_bytes(pi, l3, IP6_HEADER_LEN))
+        return -1;
+    pi->ip6 = (ip6_header *) l3;
+    len = ntohs(pi->ip6->len);
+    if (bound_ip(pi, l3, IP6_HEADER_LEN, len ? IP6_HEADER_LEN + len : 0) != 0)
+        return -1;
+
     // may be dropped due to macros plus
     //pi->ip_src = PI_IP6SRC(pi);
     //pi->ip_dst = PI_IP6DST(pi);
     pi->our = filter_packet(pi->af, &PI_IP6SRC(pi));
     vlog(0x3, "Got %s IPv6 Packet...\n", (pi->our?"our":"foregin"));
-    return;
+    return 0;
 }
 
 void parse_ip6 (packetinfo *pi)
 {
     switch (pi->ip6->next) {
         case IP_PROTO_TCP:
-            prepare_tcp(pi);
-            if (!pi->our) 
+            if (prepare_tcp(pi) != 0 || !pi->our)
                 break;
             parse_tcp(pi);
             break;
         case IP_PROTO_UDP:
-            prepare_udp(pi);
-            if (!pi->our)
+            if (prepare_udp(pi) != 0 || !pi->our)
                 break;
             parse_udp(pi);
             break;
         case IP6_PROTO_ICMP:
-            prepare_icmp(pi);
-            if (!pi->our)
+            if (prepare_icmp(pi) != 0 || !pi->our)
                 break;
             parse_icmp(pi);
             break;
@@ -651,30 +703,39 @@ void parse_arp (packetinfo *pi)
 
 void set_pkt_end_ptr (packetinfo *pi)
 {
-    /* Paranoia! */
     /* caplen, not len: only the captured bytes are there to be read */
-    if (pi->pheader->caplen <= SNAPLENGTH) {
-        pi->end_ptr = (pi->packet + pi->pheader->caplen);
-    } else {
-        pi->end_ptr = (pi->packet + SNAPLENGTH);
-    }
-    return;
+    pi->end_ptr = pi->packet + pi->pheader->caplen;
 }
 
-void prepare_tcp (packetinfo *pi)
+/* Where the transport header starts */
+static const uint8_t *transport_header (const packetinfo *pi)
 {
+    return pi->packet + pi->eth_hlen +
+        (pi->af == AF_INET ? IP_HL(pi->ip4) * 4 : IP6_HEADER_LEN);
+}
+
+/* The payload runs from start to the end of the IP packet.  There is none if
+ * the transport header already runs past that. */
+static void set_payload (packetinfo *pi, const uint8_t *start)
+{
+    pi->payload = start < pi->end_ptr ? start : pi->end_ptr;
+    pi->plen = pi->end_ptr - pi->payload;
+}
+
+int prepare_tcp (packetinfo *pi)
+{
+    const uint8_t *l4 = transport_header(pi);
+    uint32_t hlen;
+
     config.pr_s.tcp_recv++;
-    if (pi->af==AF_INET) {
-        vlog(0x3, "[*] IPv4 PROTOCOL TYPE TCP:\n");
-        pi->tcph = (tcp_header *) (pi->packet + pi->eth_hlen + (IP_HL(pi->ip4) * 4));
-        pi->plen = (pi->pheader->caplen - (TCP_OFFSET(pi->tcph)) * 4 - (IP_HL(pi->ip4) * 4) - pi->eth_hlen);
-        pi->payload = (pi->packet + pi->eth_hlen + (IP_HL(pi->ip4) * 4) + (TCP_OFFSET(pi->tcph) * 4));
-    } else if (pi->af==AF_INET6) {
-        vlog(0x3, "[*] IPv6 PROTOCOL TYPE TCP:\n");
-        pi->tcph = (tcp_header *) (pi->packet + pi->eth_hlen + IP6_HEADER_LEN);
-        pi->plen = (pi->pheader->caplen - (TCP_OFFSET(pi->tcph)) * 4 - IP6_HEADER_LEN - pi->eth_hlen);
-        pi->payload = (pi->packet + pi->eth_hlen + IP6_HEADER_LEN + (TCP_OFFSET(pi->tcph)*4));
-    }
+    vlog(0x3, "[*] IPv%d PROTOCOL TYPE TCP:\n", pi->af == AF_INET ? 4 : 6);
+    if (!have_bytes(pi, l4, TCP_HEADER_LEN))
+        return -1;
+    pi->tcph = (tcp_header *) l4;
+    /* With a bogus header length the packet is still worth tracking and
+     * fingerprinting, but there is no telling where a payload would start. */
+    hlen = TCP_OFFSET(pi->tcph) * 4;
+    set_payload(pi, hlen < TCP_HEADER_LEN ? pi->end_ptr : l4 + hlen);
     pi->proto  = IP_PROTO_TCP;
     pi->s_port = pi->tcph->src_port;
     pi->d_port = pi->tcph->dst_port;
@@ -682,7 +743,7 @@ void prepare_tcp (packetinfo *pi)
     //cx_track_simd_ipv4(pi);
     if(config.payload)
        dump_payload(pi->payload, (config.payload < pi->plen)?config.payload:pi->plen);
-    return; 
+    return 0;
 }
 
 void parse_tcp (packetinfo *pi)
@@ -758,25 +819,16 @@ bastard_checks:
     }
 }
 
-void prepare_udp (packetinfo *pi)
+int prepare_udp (packetinfo *pi)
 {
-    config.pr_s.udp_recv++;
-    if (pi->af==AF_INET) {
-        vlog(0x3, "[*] IPv4 PROTOCOL TYPE UDP:\n");
-        pi->udph = (udp_header *) (pi->packet + pi->eth_hlen + (IP_HL(pi->ip4) * 4));
-        pi->plen = pi->pheader->caplen - UDP_HEADER_LEN -
-                    (IP_HL(pi->ip4) * 4) - pi->eth_hlen;
-        pi->payload = (pi->packet + pi->eth_hlen +
-                        (IP_HL(pi->ip4) * 4) + UDP_HEADER_LEN);
+    const uint8_t *l4 = transport_header(pi);
 
-    } else if (pi->af==AF_INET6) {
-        vlog(0x3, "[*] IPv6 PROTOCOL TYPE UDP:\n");
-        pi->udph = (udp_header *) (pi->packet + pi->eth_hlen + + IP6_HEADER_LEN);
-        pi->plen = pi->pheader->caplen - UDP_HEADER_LEN -
-                    IP6_HEADER_LEN - pi->eth_hlen;
-        pi->payload = (pi->packet + pi->eth_hlen +
-                        IP6_HEADER_LEN + UDP_HEADER_LEN);
-    }
+    config.pr_s.udp_recv++;
+    vlog(0x3, "[*] IPv%d PROTOCOL TYPE UDP:\n", pi->af == AF_INET ? 4 : 6);
+    if (!have_bytes(pi, l4, UDP_HEADER_LEN))
+        return -1;
+    pi->udph = (udp_header *) l4;
+    set_payload(pi, l4 + UDP_HEADER_LEN);
     pi->proto  = IP_PROTO_UDP;
     pi->s_port = pi->udph->src_port;
     pi->d_port = pi->udph->dst_port;
@@ -784,7 +836,7 @@ void prepare_udp (packetinfo *pi)
     //cx_track_simd_ipv4(pi);
     if(config.payload)
        dump_payload(pi->payload, (config.payload < pi->plen)?config.payload:pi->plen);
-    return;
+    return 0;
 }
 
 void parse_udp (packetinfo *pi)
@@ -835,17 +887,21 @@ void parse_udp (packetinfo *pi)
     }
 }
 
-void prepare_icmp (packetinfo *pi)
+int prepare_icmp (packetinfo *pi)
 {
+    const uint8_t *l4 = transport_header(pi);
+
     config.pr_s.icmp_recv++;
+    if (!have_bytes(pi, l4, ICMP_HEADER_LEN))
+        return -1;
     if (pi->af==AF_INET) {
         vlog(0x3, "[*] IPv4 PROTOCOL TYPE ICMP:\n");
-        pi->icmph = (icmp_header *) (pi->packet + pi->eth_hlen + (IP_HL(pi->ip4) * 4));
+        pi->icmph = (icmp_header *) l4;
         pi->proto  = IP_PROTO_ICMP;
 
     } else if (pi->af==AF_INET6) {
         vlog(0x3, "[*] IPv6 PROTOCOL TYPE ICMP:\n");
-        pi->icmp6h = (icmp6_header *) (pi->packet + pi->eth_hlen + IP6_HEADER_LEN);
+        pi->icmp6h = (icmp6_header *) l4;
         pi->proto  = IP6_PROTO_ICMP;
     }
     pi->s_port = 0;
@@ -854,7 +910,7 @@ void prepare_icmp (packetinfo *pi)
      * DO change ip6->hop_lmt to 0 or something
      */
     connection_tracking(pi);
-    return;
+    return 0;
 }
 
 void parse_icmp (packetinfo *pi)

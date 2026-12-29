@@ -117,8 +117,6 @@ dhcp_fp_entry *dhcp_fingerprint(packetinfo *pi)
     if (pi->af != AF_INET || pi->ip4 == NULL)
         return NULL;
 
-    /* Bound by end_ptr, not plen: plen is derived from the outer frame's
-     * caplen, so it is too large inside a tunnel and wraps on a runt. */
     if (pi->payload == NULL || pi->payload >= pi->end_ptr)
         return NULL;
     if (dhcp_parse(pi->payload, pi->end_ptr - pi->payload, &dhcpfp) != 0)
