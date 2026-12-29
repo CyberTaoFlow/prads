@@ -237,6 +237,13 @@ if(PRADS_BUILD_TESTS)
     target_link_libraries(test_sig_flags PRIVATE
         ${HS_LIBRARIES} ${PCRE2_LIBRARIES})
     add_test(NAME sig_flags COMMAND test_sig_flags)
+
+    # DHCP option parser bounds.  Buffers end at an unmapped page, so an
+    # over-read fails the test even in a build without sanitizers.
+    add_executable(test_dhcp tests/test_dhcp.c src/dhcp.c)
+    target_include_directories(test_dhcp PRIVATE
+        src/ ${HS_INCLUDE_DIRS} ${PCRE2_INCLUDE_DIRS})
+    add_test(NAME dhcp COMMAND test_dhcp)
 endif()
 
 # -------------------------------------------------------------------
@@ -248,7 +255,7 @@ install(FILES etc/prads.conf DESTINATION ${PRADS_CONFDIR})
 
 install(FILES
     etc/tcp-syn.fp etc/tcp-synack.fp etc/tcp-fin.fp
-    etc/tcp-rst.fp etc/tcp-stray-ack.fp
+    etc/tcp-rst.fp etc/tcp-stray-ack.fp etc/dhcp.fp
     etc/tcp-service.sig etc/tcp-clients.sig etc/udp-service.sig
     etc/service-string.sig etc/icmp-data.sig etc/mtu.sig
     etc/os.sig etc/mac.sig etc/eth.sig

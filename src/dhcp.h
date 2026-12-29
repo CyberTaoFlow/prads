@@ -7,7 +7,6 @@
 #define DHCP_SERVER_PORT               67
 
 #define MAXLINE 1024
-#define MAXDHCPOPTS 20
 #define DHCP_SIG_HASHSIZE 1024
 
 /* SIGHASH(type, asig.optcnt, asig.optreqcnt) */
@@ -102,6 +101,11 @@ typedef struct _dhcp_header {
 
 
 int load_dhcp_sigs(const char *file, dhcp_fp_entry **dhcpsp[], int hashsize);
+/* Parse the DHCP message in payload[0..len) into *fp, which must be zeroed.
+ * Never reads outside that range.  Returns 0, or -1 if it is not DHCP.  On
+ * success the caller owns fp->vc (may be NULL) and must free() it. */
+int dhcp_parse(const uint8_t *payload, size_t len, dhcp_fp_entry *fp);
+/* Returns the matching signature, or NULL.  The signature table owns it. */
 dhcp_fp_entry *dhcp_fingerprint(packetinfo *pi);
 void print_data(const uint8_t* data, uint16_t dlen);
 void print_dhcp_sig(dhcp_fp_entry * e);

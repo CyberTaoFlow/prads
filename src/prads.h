@@ -492,6 +492,10 @@ typedef struct _mac_entry {
 } mac_entry;
 
 
+/* Both option counts below are uint8_t, and a parameter request list is at most
+ * 255 bytes on the wire, so this size cannot be exceeded by either. */
+#define MAXDHCPOPTS 255
+
 /* DHCP Fingerprint / Signature entry */
 typedef struct _dhcp_fp_entry {
     char *os;                   /* OS genre */
@@ -500,9 +504,9 @@ typedef struct _dhcp_fp_entry {
     uint8_t type;               /* DHCP type */
     uint8_t ttl;                /* IP TTL */
     uint8_t optcnt;             /* option count */
-    uint8_t opt[MAXOPT];        /* DHCP Options */
-    uint8_t optreqcnt;          /* request option counter (53) */
-    uint8_t optreq[MAXOPT];     /* request option counter  */
+    uint8_t opt[MAXDHCPOPTS];   /* DHCP Options */
+    uint8_t optreqcnt;          /* requested option count (55) */
+    uint8_t optreq[MAXDHCPOPTS]; /* requested options (55) */
     uint32_t line;              /* config file line */
     struct _dhcp_fp_entry *next;
 } dhcp_fp_entry;

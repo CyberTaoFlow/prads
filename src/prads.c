@@ -652,8 +652,9 @@ void parse_arp (packetinfo *pi)
 void set_pkt_end_ptr (packetinfo *pi)
 {
     /* Paranoia! */
-    if (pi->pheader->len <= SNAPLENGTH) {
-        pi->end_ptr = (pi->packet + pi->pheader->len);
+    /* caplen, not len: only the captured bytes are there to be read */
+    if (pi->pheader->caplen <= SNAPLENGTH) {
+        pi->end_ptr = (pi->packet + pi->pheader->caplen);
     } else {
         pi->end_ptr = (pi->packet + SNAPLENGTH);
     }

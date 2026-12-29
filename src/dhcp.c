@@ -46,99 +46,93 @@ void print_dhcp_header(dhcp_header *dhcph)
 }
 
 
-dhcp_fp_entry *dhcp_fingerprint(packetinfo *pi)
+int dhcp_parse(const uint8_t *payload, size_t len, dhcp_fp_entry *fp)
 {
-    plog("Got DHCP packet:\n");
-    config.pr_s.dhcp_os_assets++;
+    const uint8_t *p, *end;
 
-    uint8_t dhcp_header_length;
-    uint8_t *dhcp_mc;
-    uint8_t *dhcp_options;
-    uint8_t optlen = 0;
-    uint8_t dhcp_opt_type = 0;
-    uint8_t end_opt_parsing = 0;
+    if (len < sizeof(dhcp_header) + BOOTP_COOKIE_SIZE)
+        return -1;
+    if (memcmp(payload + sizeof(dhcp_header), vendcookie, BOOTP_COOKIE_SIZE) != 0)
+        return -1;
 
-    /*
-    dhcp_header *dhcph;
-    dhcph = (dhcp_header *) (pi->payload);
-    print_dhcp_header(dhcph);
-    */
-    dhcp_header_length = sizeof(dhcp_header);
-    dhcp_mc = (uint8_t *) (pi->payload + dhcp_header_length);
+    p   = payload + sizeof(dhcp_header) + BOOTP_COOKIE_SIZE;
+    end = payload + len;
 
-    /* TODO: check and bail if not there */  
-//plog("Magic Cookie: %d%d%d%d\n", *dhcp_mc, *(dhcp_mc+1), *(dhcp_mc+2), *(dhcp_mc+3)); // 99 130 83 99
+    while (p < end && fp->optcnt < MAXDHCPOPTS) {
+        uint8_t opt = *p++;
 
-    dhcp_options = (uint8_t *) dhcp_mc + BOOTP_COOKIE_SIZE;
-    uint8_t *optptr = dhcp_options;
-    uint8_t max_len = (pi->plen - dhcp_header_length - BOOTP_COOKIE_SIZE);
+        /* PAD and END are a lone tag byte, with no length (RFC 2132, 3.1-3.2) */
+        if (opt == DHCP_OPTION_PAD)
+            continue;
+        if (opt == DHCP_OPTION_END) {
+            fp->opt[fp->optcnt++] = opt;
+            break;
+        }
 
-    dhcp_fp_entry dhcpfp = {0}; //guarantee it's empty this sig
-    dhcpfp.ttl = pi->ip4->ip_ttl;
+        /* Everything else is tag, length, data.  Stop at a truncated one. */
+        if (p == end)
+            break;
+        uint8_t optsize = *p++;
+        if (optsize > end - p)
+            break;
 
+        fp->opt[fp->optcnt++] = opt;
 
-    uint8_t optcnt = 0;
-    
-    while (optlen < max_len) {
-        uint8_t i;
-
-        uint8_t opt      = *(optptr);
-        uint8_t optsize  = *(optptr+1);
-        uint8_t *optdata =   optptr+2;
-
-        dhcpfp.opt[optcnt] = opt;
-
-        switch(opt) {
+        switch (opt) {
             case DHCP_OPTION_TYPE: /* 53 */
-                if (optsize == 1) {
-                    dhcp_opt_type = *optdata;
-                    dhcpfp.type = dhcp_opt_type;
-                }
+                if (optsize == 1)
+                    fp->type = *p;
                 break;
             case DHCP_OPTION_OPTIONREQ: /* 55 */
-                if (optsize > 0) {
-                    uint8_t optreqcnt = 0;
-                    for (i=2; i < optsize+2; i++) {
-                        dhcpfp.optreq[optreqcnt] = *(optptr+i);
-                        optreqcnt++;
-                    }
-                    dhcpfp.optreqcnt = optreqcnt;
-                }
+                /* optsize <= 255 == sizeof(fp->optreq) */
+                memcpy(fp->optreq, p, optsize);
+                fp->optreqcnt = optsize;
                 break;
             case DHCP_OPTION_CLASS_IDENTIFIER: /* 60 */
                 if (optsize > 0) {
-                    dhcpfp.vc = calloc(1, optsize + 1);
-                    strncpy(dhcpfp.vc, (char*) optdata, optsize);
+                    char *vc = calloc(1, optsize + 1);
+                    if (vc != NULL) {
+                        memcpy(vc, p, optsize);
+                        free(fp->vc); /* the option may be repeated */
+                        fp->vc = vc;
+                    }
                 }
-                break;
-            case DHCP_OPTION_PAD: /* 0 */
-                break;
-            case DHCP_OPTION_END: /* 255 */
-                end_opt_parsing = 1;
-                optcnt++;
                 break;
             default:
                 break;
         }
 
-        optptr = optptr + optsize + 2;        
-
-        optlen = optlen + optsize + 2;
-
-        if (end_opt_parsing == 1) break;
-
-        /* Just to be sure */
-        if (*(optptr) != DHCP_OPTION_END) {
-            if (optptr + *(optptr+1) + 2 > pi->payload + pi->plen) break;
-        }
-        optcnt++;
+        p += optsize;
     }
-    dhcpfp.optcnt = optcnt;
+
+    return 0;
+}
+
+dhcp_fp_entry *dhcp_fingerprint(packetinfo *pi)
+{
+    dhcp_fp_entry dhcpfp = {0}; //guarantee it's empty this sig
+    dhcp_fp_entry *match;
+
+    /* Ports 68 -> 67 over IPv6 is not DHCP, and there is no ip4 header */
+    if (pi->af != AF_INET || pi->ip4 == NULL)
+        return NULL;
+
+    /* Bound by end_ptr, not plen: plen is derived from the outer frame's
+     * caplen, so it is too large inside a tunnel and wraps on a runt. */
+    if (pi->payload == NULL || pi->payload >= pi->end_ptr)
+        return NULL;
+    if (dhcp_parse(pi->payload, pi->end_ptr - pi->payload, &dhcpfp) != 0)
+        return NULL;
+
+    plog("Got DHCP packet:\n");
+    config.pr_s.dhcp_os_assets++;
+    dhcpfp.ttl = pi->ip4->ip_ttl;
 
     print_dhcp_sig(&dhcpfp);
     plog("\n");
 
-    dhcp_fp_entry *match = find_dhcp_match(&dhcpfp, pi);
+    match = find_dhcp_match(&dhcpfp, pi);
+    free(dhcpfp.vc);
 
 #define OS_DHCP = 0x01
     //update_asset_os(pi, OS_DHCP, NULL, &dhcpfp, tstamp);
@@ -150,14 +144,13 @@ dhcp_fp_entry *find_dhcp_match(dhcp_fp_entry *dhcpfp, packetinfo *pi)
     dhcp_fp_entry* p;
     uint32_t j;
     
-    //uint32_t hashsize; // = config.sig_hashsize;
-
-    //if(!hashsize)
-    //    hashsize = DHCP_SIG_HASHSIZE;
-
     uint32_t index;
-    
-    index = (DHCP_SIGHASH(dhcpfp->type, dhcpfp->optcnt) % 331);
+
+    /* No table if the signature file could not be loaded */
+    if (config.sig_dhcp == NULL || config.sig_hashsize == 0)
+        return NULL;
+
+    index = (DHCP_SIGHASH(dhcpfp->type, dhcpfp->optcnt) % config.sig_hashsize);
 
     p = config.sig_dhcp[index];
     while (p) {
@@ -204,7 +197,7 @@ dhcp_fp_entry *find_dhcp_match(dhcp_fp_entry *dhcpfp, packetinfo *pi)
 continue_search:
         p = p->next;
     }
-    return dhcpfp;
+    return p;
 }
 
 void print_data(const uint8_t* data, uint16_t dlen) {
@@ -248,8 +241,8 @@ int load_dhcp_sigs(const char *file, dhcp_fp_entry **dhcpsp[], int hashsize)
         hashsize = DHCP_SIG_HASHSIZE;
     if(*dhcpsp == NULL){
         *dhcpsp = calloc(hashsize, sizeof(dhcp_fp_entry*));
-        sig = *dhcpsp;
     }
+    sig = *dhcpsp;
 
     while ((p = fgets(buf, sizeof(buf), f))) {
         uint32_t l;
@@ -296,7 +289,7 @@ int load_dhcp_sigs(const char *file, dhcp_fp_entry **dhcpsp[], int hashsize)
         parse_dhcp_sig_opts(&asig, opts);
         parse_dhcp_sig_optreq(&asig, optreq);
 
-        uint32_t index = (DHCP_SIGHASH(asig.type, asig.optcnt) % 331);
+        uint32_t index = (DHCP_SIGHASH(asig.type, asig.optcnt) % hashsize);
         e = sig[index];
  
         if (!e) {
