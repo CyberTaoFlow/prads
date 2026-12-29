@@ -78,14 +78,10 @@ static void usage();
 void check_vlan (packetinfo *pi);
 void prepare_eth (packetinfo *pi);
 int  prepare_ip4 (packetinfo *pi);
-void prepare_ip4ip (packetinfo *pi);
 int  prepare_ip6 (packetinfo *pi);
-void prepare_ip6ip (packetinfo *pi);
 int  prepare_tcp (packetinfo *pi);
 int  prepare_udp (packetinfo *pi);
 int  prepare_icmp (packetinfo *pi);
-void prepare_gre (packetinfo *pi);
-void prepare_greip (packetinfo *pi);
 void prepare_other (packetinfo *pi);
 void parse_eth (packetinfo *pi);
 void parse_ip4 (packetinfo *pi);
@@ -93,7 +89,7 @@ void parse_ip6 (packetinfo *pi);
 void parse_tcp (packetinfo *pi);
 void parse_udp (packetinfo *pi);
 void parse_icmp (packetinfo *pi);
-void parse_gre (packetinfo *pi);
+int parse_tunnel (packetinfo *pi, uint8_t proto, const uint8_t *start);
 void parse_other (packetinfo *pi);
 void parse_arp (packetinfo *pi);
 int  parse_network (char *net_s, struct in6_addr *network);
@@ -374,6 +370,13 @@ static int bound_ip (packetinfo *pi, const uint8_t *l3, uint32_t hlen, uint32_t 
     return 0;
 }
 
+/* Where the transport header starts */
+static const uint8_t *transport_header (const packetinfo *pi)
+{
+    return pi->packet + pi->eth_hlen +
+        (pi->af == AF_INET ? IP_HL(pi->ip4) * 4 : IP6_HEADER_LEN);
+}
+
 /* The prepare_ functions below return -1, before the packet is tracked, if its
  * headers are malformed or were not captured in full. */
 
@@ -415,22 +418,11 @@ void parse_ip4 (packetinfo *pi)
             parse_icmp(pi);
             break;
         case IP_PROTO_IP4:
-            prepare_ip4ip(pi);
-            break;
+        case IP_PROTO_IPIP:
         case IP_PROTO_IP6:
-            prepare_ip4ip(pi);
-            break;
         case IP_PROTO_GRE:
-            /* Note: fragmented IPv4 GRE packets will be
-               skipped in the following functions as the
-               interesting information for prads is in the
-               first packet and flow-assembly is not part
-               of prads
-             */
-            prepare_gre(pi);
-            parse_gre(pi);
+            parse_tunnel(pi, pi->ip4->ip_p, transport_header(pi));
             break;
-
         default:
         prepare_other(pi);
         if (!pi->our)
@@ -440,183 +432,101 @@ void parse_ip4 (packetinfo *pi)
     return;
 }
 
-void prepare_gre (packetinfo *pi)
+/* Decode the packet carried by pi, from start on. */
+static void parse_inner (const packetinfo *pi, const uint8_t *start, uint32_t af)
 {
-    config.pr_s.gre_recv++;
-    // do not handle fragmented IPv4 gre packets
-    if(pi->af == AF_INET && pi->ip4->ip_off > 0){
+    packetinfo inner;
+
+    if (pi->tunnels >= MAX_TUNNELS)
         return;
+    memset(&inner, 0, sizeof(inner));
+    inner.tunnels = pi->tunnels + 1;
+    inner.pheader = pi->pheader;
+    inner.packet = start;
+    inner.end_ptr = pi->end_ptr;
+    if (af == AF_INET) {
+        if (prepare_ip4(&inner) == 0)
+            parse_ip4(&inner);
+    } else {
+        if (prepare_ip6(&inner) == 0)
+            parse_ip6(&inner);
     }
-    if((pi->pheader->caplen - pi->eth_hlen) < GRE_HDR_LEN)    {
+}
+
+static void parse_gre (packetinfo *pi, const uint8_t *start)
+{
+    const gre_header *gre = (const gre_header *) start;
+    uint32_t hlen = GRE_HDR_LEN;
+
+    if (!have_bytes(pi, start, GRE_HDR_LEN))
         return;
-    }
-    if (pi->af == AF_INET) {
-        vlog(0x3, "[*] IPv4 PROTOCOL TYPE GRE:\n");
-        pi->greh = (gre_header *) (pi->packet + pi->eth_hlen + (IP_HL(pi->ip4) * 4));
-    } else if (pi->af == AF_INET6) {
-        vlog(0x3, "[*] IPv6 PROTOCOL TYPE GRE:\n");
-        pi->greh = (gre_header *) (pi->packet + pi->eth_hlen + IP6_HEADER_LEN);
-    }
     pi->proto = IP_PROTO_GRE;
-    return;
-}
+    if (pi->our)
+        update_asset(pi);
 
-void parse_gre (packetinfo *pi)
-{
-    uint16_t gre_header_len = GRE_HDR_LEN;
-    gre_sre_header *gsre = NULL;
-    uint16_t len = (pi->pheader->caplen - pi->eth_hlen);
-
-    // do not process invalid packets
-    if(len < GRE_HDR_LEN){
+    /* Version 1 is PPTP, which carries PPP rather than IP. */
+    if (GRE_GET_VERSION(gre) != GRE_VERSION_0)
         return;
+
+    if (GRE_FLAG_ISSET_CHKSUM(gre) || GRE_FLAG_ISSET_ROUTE(gre))
+        hlen += GRE_CHKSUM_LEN + GRE_OFFSET_LEN;
+    if (GRE_FLAG_ISSET_KY(gre))
+        hlen += GRE_KEY_LEN;
+    if (GRE_FLAG_ISSET_SQ(gre))
+        hlen += GRE_SEQ_LEN;
+    if (GRE_FLAG_ISSET_ROUTE(gre)) {
+        /* Source route entries (RFC 1701), up to and including an empty one:
+         * address family (2 bytes), offset, length, then length more bytes. */
+        uint8_t len;
+        do {
+            if (!have_bytes(pi, start, hlen + GRE_SRE_HDR_LEN))
+                return;
+            len = start[hlen + 3];
+            hlen += GRE_SRE_HDR_LEN + len;
+        } while (len != 0);
     }
-    // do not process fragmented GRE packets
-    if(pi->af == AF_INET && pi->ip4->ip_off > 0){
-	return;
-    }
 
-    update_asset(pi);
-
-    switch (GRE_GET_VERSION(pi->greh))
-    {
-        case GRE_VERSION_0:
-            /* Adjust header length based on content */
-            if (GRE_FLAG_ISSET_KY(pi->greh))
-                gre_header_len += GRE_KEY_LEN;
-            if (GRE_FLAG_ISSET_SQ(pi->greh))
-                gre_header_len += GRE_SEQ_LEN;
-            if (GRE_FLAG_ISSET_CHKSUM(pi->greh) || GRE_FLAG_ISSET_ROUTE(pi->greh))
-                gre_header_len += GRE_CHKSUM_LEN + GRE_OFFSET_LEN;
-            if (gre_header_len > len)   {
-                return;
-            }
-            if (GRE_FLAG_ISSET_ROUTE(pi->greh))
-            {
-                gsre = (gre_sre_header *)(pi->greh + gre_header_len);
-                if (gsre == NULL) return;
-                while (1)
-                {
-                    if ((gre_header_len+GRE_SRE_HDR_LEN) > len) {
-                        break;
-                    }
-                    gre_header_len += GRE_SRE_HDR_LEN;
-
-                    if (gsre != NULL && (ntohs(gsre->af) == 0) && (gsre->sre_length == 0))
-                        break;
-
-                    gre_header_len += gsre->sre_length;
-                    gsre = (gre_sre_header *)(pi->greh + gre_header_len);
-                    if (gsre == NULL)
-                        return;
-                }
-            }
-            pi->gre_hlen = gre_header_len;
+    switch (GRE_GET_PROTO(gre)) {
+        case ETHERNET_TYPE_IP:
+            parse_inner(pi, start + hlen, AF_INET);
             break;
-
-        case GRE_VERSION_1:
-            /* GRE version 1 doenst support the fields below RFC 1701 */
-            if (GRE_FLAG_ISSET_CHKSUM(pi->greh))    {
-                return;
-            }
-            if (GRE_FLAG_ISSET_ROUTE(pi->greh)) {
-                return;
-            }
-            if (GRE_FLAG_ISSET_SSR(pi->greh))   {
-                return;
-            }
-            if (GRE_FLAG_ISSET_RECUR(pi->greh)) {
-                return;
-            }
-            if (GREV1_FLAG_ISSET_FLAGS(pi->greh))   {
-                return;
-            }
-            if (GRE_GET_PROTO(pi->greh) != GRE_PROTO_PPP)  {
-                return;
-            }
-            if (!(GRE_FLAG_ISSET_KY(pi->greh))) {
-                return;
-            }
-
-            gre_header_len += GRE_KEY_LEN;
-
-            /* Adjust header length based on content */
-            if (GRE_FLAG_ISSET_SQ(pi->greh))
-                gre_header_len += GRE_SEQ_LEN;
-            if (GREV1_FLAG_ISSET_ACK(pi->greh))
-                gre_header_len += GREV1_ACK_LEN;
-            if (gre_header_len > len)   {
-                return;
-            }
+        case ETHERNET_TYPE_IPV6:
+            parse_inner(pi, start + hlen, AF_INET6);
             break;
-
         default:
-            /* Error */
-            return;
-    }
-
-    prepare_greip(pi);
-    return;
-}
-
-void prepare_ip6ip (packetinfo *pi)
-{
-    packetinfo pipi;
-    memset(&pipi, 0, sizeof(packetinfo));
-    config.pr_s.ip6ip_recv++;
-    pipi.pheader = pi->pheader;
-    pipi.packet = (pi->packet + pi->eth_hlen + IP6_HEADER_LEN);
-    pipi.end_ptr = pi->end_ptr;
-    if (pi->ip6->next == IP_PROTO_IP4) {
-        if (prepare_ip4(&pipi) == 0)
-            parse_ip4(&pipi);
-        return;
-    } else {
-        if (prepare_ip6(&pipi) == 0)
-            parse_ip6(&pipi);
-        return;
+            vlog(0x3, "[*] - NOT CHECKING GRE PACKAGE TYPE %x\n", GRE_GET_PROTO(gre));
     }
 }
 
-void prepare_greip (packetinfo *pi)
+/*
+ * If proto, whose header is at start, is a tunnel, decode what is inside.
+ * Returns whether it was one.
+ *
+ * There is no reassembly.  The first fragment of a tunnel packet has the inner
+ * headers and is decoded; the others start somewhere in the middle, and are not.
+ */
+int parse_tunnel (packetinfo *pi, uint8_t proto, const uint8_t *start)
 {
-    packetinfo pipi;
-    memset(&pipi, 0, sizeof(packetinfo));
-    pipi.pheader = pi->pheader;
-    pipi.packet = (pi->packet + pi->eth_hlen + pi->gre_hlen);
-    pipi.end_ptr = pi->end_ptr;
-    if (GRE_GET_PROTO(pi->greh) == IP_PROTO_IP4) {
-        if (prepare_ip4(&pipi) == 0)
-            parse_ip4(&pipi);
-        return;
-    } else if (GRE_GET_PROTO(pi->greh) == IP_PROTO_IP6) {
-        if (prepare_ip6(&pipi) == 0)
-            parse_ip6(&pipi);
-        return;
-    } else {
-        /* Not more implemented atm */
-        vlog(0x3, "[*] - NOT CHECKING GRE PACKAGE TYPE Other\n");
-        return;
-    }
-}
+    int later = pi->af == AF_INET && (ntohs(pi->ip4->ip_off) & IP_OFFMASK) != 0;
 
-void prepare_ip4ip (packetinfo *pi)
-{
-    packetinfo pipi;
-    memset(&pipi, 0, sizeof(packetinfo));
-    config.pr_s.ip4ip_recv++;
-    pipi.pheader = pi->pheader;
-    pipi.packet = (pi->packet + pi->eth_hlen + (IP_HL(pi->ip4) * 4));
-    pipi.end_ptr = pi->end_ptr;
-    if (pi->ip4->ip_p == IP_PROTO_IP4) {
-        if (prepare_ip4(&pipi) == 0)
-            parse_ip4(&pipi);
-        return;
-    } else {
-        if (prepare_ip6(&pipi) == 0)
-            parse_ip6(&pipi);
-        return;
+    switch (proto) {
+        case IP_PROTO_IP4:
+        case IP_PROTO_IPIP:
+        case IP_PROTO_IP6:
+            if (pi->af == AF_INET)
+                config.pr_s.ip4ip_recv++;
+            else
+                config.pr_s.ip6ip_recv++;
+            if (!later)
+                parse_inner(pi, start, proto == IP_PROTO_IP6 ? AF_INET6 : AF_INET);
+            return 1;
+        case IP_PROTO_GRE:
+            config.pr_s.gre_recv++;
+            if (!later)
+                parse_gre(pi, start);
+            return 1;
     }
+    return 0;
 }
 
 int prepare_ip6 (packetinfo *pi)
@@ -643,6 +553,8 @@ int prepare_ip6 (packetinfo *pi)
 
 void parse_ip6 (packetinfo *pi)
 {
+    const uint8_t *l4 = transport_header(pi);
+
     switch (pi->ip6->next) {
         case IP_PROTO_TCP:
             if (prepare_tcp(pi) != 0 || !pi->our)
@@ -660,11 +572,17 @@ void parse_ip6 (packetinfo *pi)
             parse_icmp(pi);
             break;
         case IP_PROTO_IP4:
-            prepare_ip6ip(pi);
-            break;
+        case IP_PROTO_IPIP:
         case IP_PROTO_IP6:
-            prepare_ip6ip(pi);
+        case IP_PROTO_GRE:
+            parse_tunnel(pi, pi->ip6->next, l4);
             break;
+        case IP6_PROTO_DSTOPTS:
+            /* Linux tunnels put their encapsulation limit (RFC 2473) in here
+             * by default.  Extension headers are otherwise not followed. */
+            if (have_bytes(pi, l4, 8) && parse_tunnel(pi, l4[0], l4 + (l4[1] + 1) * 8))
+                break;
+            // fallthrough
 
         default:
         prepare_other(pi);
@@ -705,13 +623,6 @@ void set_pkt_end_ptr (packetinfo *pi)
 {
     /* caplen, not len: only the captured bytes are there to be read */
     pi->end_ptr = pi->packet + pi->pheader->caplen;
-}
-
-/* Where the transport header starts */
-static const uint8_t *transport_header (const packetinfo *pi)
-{
-    return pi->packet + pi->eth_hlen +
-        (pi->af == AF_INET ? IP_HL(pi->ip4) * 4 : IP6_HEADER_LEN);
 }
 
 /* The payload runs from start to the end of the IP packet.  There is none if

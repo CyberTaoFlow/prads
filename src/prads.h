@@ -68,30 +68,30 @@
 #define ARPOP_NAK                     10 /* (ATM)ARP NAK.  */
 
 #define IP_PROTO_ICMP                 1
+#define IP_PROTO_IP4                  4
 #define IP_PROTO_TCP                  6
 #define IP_PROTO_UDP                  17
 #define IP_PROTO_IP6                  41
 #define IP_PROTO_GRE                  47
-#define IP_PROTO_IP4                  94
+#define IP_PROTO_IPIP                 94  /* historic; everyone uses 4 */
 #define IP6_PROTO_HOPOPT              0
 #define IP6_PROTO_ROUTE               43
 #define IP6_PROTO_FRAG                44
 #define IP6_PROTO_ICMP                58
 #define IP6_PROTO_NONXT               59
+#define IP6_PROTO_DSTOPTS             60
 #define MAX_IP_PROTO                  255
 #define MAX_PORTS                     65536
 
 #define GRE_VERSION_0                 0x0000
-#define GRE_VERSION_1                 0x0001
 #define GRE_HDR_LEN                   4
-#define GREV1_ACK_LEN                 4
-#define GREV1_HDR_LEN                 8
 #define GRE_CHKSUM_LEN                2
 #define GRE_OFFSET_LEN                2
 #define GRE_KEY_LEN                   4
 #define GRE_SEQ_LEN                   4
 #define GRE_SRE_HDR_LEN               4
-#define GRE_PROTO_PPP                 0x880b
+
+#define MAX_TUNNELS                   8   /* within one another, per packet */
 
 #define IP4_HEADER_LEN                20
 #define IP6_HEADER_LEN                40
@@ -450,16 +450,6 @@ typedef struct _gre_header
 #define GRE_GET_VERSION(r)        (r->version & 0x07)
 #define GRE_GET_FLAGS(r)          (r->version & 0xF8)
 #define GRE_GET_PROTO(r)          ntohs(r->ether_type)
-#define GREV1_FLAG_ISSET_FLAGS(r) (r->version & 0x78)
-#define GREV1_FLAG_ISSET_ACK(r)   (r->version & 0x80)
-
-typedef struct _gre_sre_header
-{
-    uint16_t    af;            
-    uint8_t     sre_offset;
-    uint8_t     sre_length;
-    uint8_t     *routing;
-} gre_sre_header;
 
 /* Fingerprint / Signature entry */
 typedef struct _fp_entry {
@@ -660,8 +650,7 @@ typedef struct _packetinfo {
     udp_header      *udph;          /* udp header struct pointer */
     icmp_header     *icmph;         /* icmp header struct pointer */
     icmp6_header    *icmp6h;        /* icmp6 header struct pointer */ 
-    gre_header      *greh;          /* GRE header struct pointer */
-    uint16_t        gre_hlen;       /* Length of dynamic GRE header length */
+    uint8_t         tunnels;        /* How many tunnels this packet was inside */
     const uint8_t   *end_ptr;       /* Paranoid end pointer of packet */
     const uint8_t   *payload;       /* char pointer to transport payload */
     uint32_t        plen;           /* transport payload length */

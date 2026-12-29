@@ -11,6 +11,7 @@
 #include "prads.h"
 #include "config.h"
 #include "sys_func.h"
+#include "assets.h"
 #include "hs_engine.h"
 #include "servicefp/servicefp.h"
 #include "output-plugins/log.h"
@@ -126,6 +127,23 @@ static frame ip6(frame f, int proto, int src, int dst)
     uint8_t h[40] = { 0x60,0,0,0, f.n >> 8, f.n, proto, 64 };
     h[8] = h[24] = 0xfd; h[23] = src; h[39] = dst;
     push(&f, h, 40);
+    return f;
+}
+
+/* opts: the optional fields the flags call for, in order */
+static frame gre(frame f, int flags, int version, int type, const char *opts, int optlen)
+{
+    uint8_t h[4] = { flags, version, type >> 8, type };
+    push(&f, opts, optlen);
+    push(&f, h, 4);
+    return f;
+}
+
+/* With the destination options that Linux tunnels add by default */
+static frame encaplimit(frame f, int proto)
+{
+    uint8_t h[8] = { proto, 0, 4, 1, 4, 1, 0, 0 };
+    push(&f, h, 8);
     return f;
 }
 
@@ -276,46 +294,144 @@ static void test_lengths(void)
 
 /* ---- through got_packet() --------------------------------------------- */
 
-/* A fresh flow each time: identification stops once a service is known. */
+/* A new server each time: a service is only reported once per host. */
 static const char *exchange(frame (*wrap)(frame, int, int), frame reply)
 {
-    static int port = 20000;
+    static int srv = 1;
+    const int cli = 1, port = 20000;
     frame f;
 
-    port++;
+    srv++;
+    f = wrap(tcp(NONE, port, 22, 0x02, SYNOPTS, 20), cli, srv);  feed(&f, f.n);
+    f = wrap(tcp(NONE, 22, port, 0x12, SYNOPTS, 20), srv, cli);  feed(&f, f.n);
+    f = wrap(tcp(NONE, port, 22, 0x10, "", 0), cli, srv);        feed(&f, f.n);
     seen[0] = '\0';
-    f = wrap(tcp(NONE, port, 22, 0x02, SYNOPTS, 20), 1, 2);  feed(&f, f.n);
-    f = wrap(tcp(NONE, 22, port, 0x12, SYNOPTS, 20), 2, 1);  feed(&f, f.n);
-    f = wrap(tcp(NONE, port, 22, 0x10, "", 0), 1, 2);        feed(&f, f.n);
-    seen[0] = '\0';
-    reply = tcp(reply, 22, port, 0x18, "", 0);
-    f = wrap(reply, 2, 1);
-    feed(&f, f.n);
+    f = wrap(tcp(reply, 22, port, 0x18, "", 0), srv, cli);       feed(&f, f.n);
     return seen;
 }
 
 static frame plain(frame f, int s, int d) { return eth(ip4(f, 6, s, d), 0x0800); }
 static frame leaky(frame f, int s, int d)
 {
-    return trailer(eth(ip4(f, 6, s + 10, d + 10), 0x0800), SSH, sizeof(SSH) - 1);
-}
-static frame sixin4(frame f, int s, int d)
-{
-    return eth(ip4(ip6(f, 6, s, d), IP_PROTO_IP6, s, d), 0x0800);
+    return trailer(eth(ip4(f, 6, s, d), 0x0800), SSH, sizeof(SSH) - 1);
 }
 /* The trailer sits inside the outer packet but outside the inner one. */
 static frame leaky_tunnel(frame f, int s, int d)
 {
-    f = trailer(ip6(f, 6, s + 10, d + 10), SSH, sizeof(SSH) - 1);
+    f = trailer(ip6(f, 6, s, d), SSH, sizeof(SSH) - 1);
     return eth(ip4(f, IP_PROTO_IP6, s, d), 0x0800);
+}
+
+/*
+ * Tunnels.  The outer addresses are 100 higher, so that nothing found in these
+ * can have come from the outer header.  All numbers are spelled out:
+ * the constants in prads.h are part of what is being tested.
+ */
+static frame out4(frame f, int proto, int s, int d)
+{
+    f = ip4(f, proto, s + 100, d + 100);
+    f.b[6] = 0x40;              /* DF, as tunnels normally set */
+    return eth(f, 0x0800);
+}
+static frame out6(frame f, int proto, int s, int d)
+{
+    return eth(ip6(f, proto, s + 100, d + 100), 0x86dd);
+}
+#define TUNNEL(name, ...) \
+    static frame name(frame f, int s, int d) { return __VA_ARGS__; }
+#define IN4 ip4(f, 6, s, d)
+#define IN6 ip6(f, 6, s, d)
+
+TUNNEL(t_4in4,    out4(IN4, 4, s, d))
+TUNNEL(t_4in4_94, out4(IN4, 94, s, d))
+TUNNEL(t_6in4,    out4(IN6, 41, s, d))
+TUNNEL(t_4in6,    out6(IN4, 4, s, d))
+TUNNEL(t_6in6,    out6(IN6, 41, s, d))
+TUNNEL(t_4in6_lim, out6(encaplimit(IN4, 4), 60, s, d))
+TUNNEL(t_6in6_lim, out6(encaplimit(IN6, 41), 60, s, d))
+TUNNEL(t_gre44,   out4(gre(IN4, 0, 0, 0x0800, "", 0), 47, s, d))
+TUNNEL(t_gre64,   out4(gre(IN6, 0, 0, 0x86dd, "", 0), 47, s, d))
+TUNNEL(t_gre46,   out6(gre(IN4, 0, 0, 0x0800, "", 0), 47, s, d))
+TUNNEL(t_gre66_lim, out6(encaplimit(gre(IN6, 0, 0, 0x86dd, "", 0), 47), 60, s, d))
+TUNNEL(t_gre_c,   out4(gre(IN4, 0x80, 0, 0x0800, "CCOO", 4), 47, s, d))
+TUNNEL(t_gre_k,   out4(gre(IN4, 0x20, 0, 0x0800, "KKKK", 4), 47, s, d))
+TUNNEL(t_gre_s,   out4(gre(IN4, 0x10, 0, 0x0800, "SSSS", 4), 47, s, d))
+TUNNEL(t_gre_cks, out4(gre(IN4, 0xb0, 0, 0x0800, "CCOOKKKKSSSS", 12), 47, s, d))
+/* One IPv4 source route of two hops, then the empty entry */
+TUNNEL(t_gre_r,   out4(gre(IN4, 0x40, 0, 0x0800, "CCOO\x08\0\0\x08HOP1HOP2\0\0\0\0", 20), 47, s, d))
+TUNNEL(t_gre_vlan, vlan(ip4(gre(IN4, 0, 0, 0x0800, "", 0), 47, s + 100, d + 100), 0x0800))
+TUNNEL(t_gre_in_gre, out4(gre(ip4(gre(IN4, 0, 0, 0x0800, "", 0), 47, s + 50, d + 50), 0x20, 0, 0x0800, "KKKK", 4), 47, s, d))
+
+/* Not decoded */
+TUNNEL(n_pptp,    out4(gre(IN4, 0x20, 1, 0x0800, "LLCC", 4), 47, s, d))
+TUNNEL(n_ether,   out4(gre(IN4, 0, 0, 0x6558, "", 0), 47, s, d))
+TUNNEL(n_dstopts, out6(encaplimit(f, 6), 60, s, d))
+static frame n_deep(frame f, int s, int d)
+{
+    int i;
+    f = IN4;
+    for (i = 0; i < 9; i++)
+        f = ip4(f, 4, s + 50, d + 50);
+    return eth(f, 0x0800);
+}
+static frame t_deep(frame f, int s, int d)
+{
+    int i;
+    f = IN4;
+    for (i = 0; i < 8; i++)
+        f = ip4(f, 4, s + 50, d + 50);
+    return eth(f, 0x0800);
+}
+
+/* Fragments of the outer packet: more to come, or not the first */
+static frame fragment(frame f, int off)
+{
+    f.b[14 + 6] = off >> 8;
+    f.b[14 + 7] = off;
+    return f;
+}
+TUNNEL(t_first_gre, fragment(t_gre44(f, s, d), 0x2000))
+TUNNEL(t_first_ip,  fragment(t_4in4(f, s, d), 0x2000))
+TUNNEL(n_later_gre, fragment(t_gre44(f, s, d), 185))
+TUNNEL(n_later_ip,  fragment(t_4in4(f, s, d), 0x2000 | 185))
+
+static const struct { const char *name; frame (*wrap)(frame, int, int); int found; } tunnels[] = {
+#define T(f) { #f, t_##f, 1 }
+#define N(f) { #f, n_##f, 0 }
+    T(4in4), T(4in4_94), T(6in4), T(4in6), T(6in6), T(4in6_lim), T(6in6_lim),
+    T(gre44), T(gre64), T(gre46), T(gre66_lim),
+    T(gre_c), T(gre_k), T(gre_s), T(gre_cks), T(gre_r), T(gre_vlan), T(gre_in_gre),
+    T(deep), T(first_gre), T(first_ip),
+    N(pptp), N(ether), N(dstopts), N(deep), N(later_gre), N(later_ip),
+};
+#define N_TUNNELS (sizeof(tunnels) / sizeof(tunnels[0]))
+
+static int asset_known(uint32_t ip)
+{
+    ip4_header h = { .ip_src = htonl(ip) };
+    packetinfo pi = { .af = AF_INET, .ip4 = &h };
+    return asset_lookup(&pi) == SUCCESS;
 }
 
 static void test_detection(void)
 {
+    size_t i;
+    frame f;
+
     CHECK(strstr(exchange(plain, SSHD), "ssh:OpenSSH 9.9"), "ssh");
-    CHECK(strstr(exchange(sixin4, SSHD), "ssh:OpenSSH 9.9"), "ssh in 6in4");
     CHECK(!strstr(exchange(leaky, NONE), "ssh:"), "ssh in frame trailer");
     CHECK(!strstr(exchange(leaky_tunnel, NONE), "ssh:"), "ssh in tunnel trailer");
+    for (i = 0; i < N_TUNNELS; i++)
+        CHECK(!strstr(exchange(tunnels[i].wrap, SSHD), "ssh:OpenSSH 9.9") == !tunnels[i].found,
+              tunnels[i].name);
+
+    /* A tunnel endpoint is an asset too, if it is in one of our networks. */
+    f = eth(ip4(gre(NONE, 0, 0, 0x0800, "", 0), 47, 201, 1), 0x0800);
+    feed(&f, f.n);
+    CHECK(asset_known(0x0a0000c9), "gre endpoint");
+    f.b[14 + 12] = 203;         /* 203.0.0.201 */
+    feed(&f, f.n);
+    CHECK(!asset_known(0xcb0000c9), "foreign gre endpoint");
 }
 
 static size_t samples(frame *out)
@@ -323,7 +439,7 @@ static size_t samples(frame *out)
     static const char dns[] = "\x12\x34\x81\x80\0\1\0\0\0\0\0\0\1a\0\0\1\0\1";
     static uint8_t dhcp[260] = { 1, 1, 6 };
     frame q = data(dns, sizeof(dns) - 1);
-    size_t n = 0;
+    size_t n = 0, i;
 
     memcpy(dhcp + 236, "\x63\x82\x53\x63\x35\1\1\x37\3\1\3\6\x0c\2hi\xff", 17);
     out[n++] = eth(ip4(tcp(NONE, 30000, 80, 0x02, SYNOPTS, 20), 6, 1, 2), 0x0800);
@@ -335,9 +451,8 @@ static size_t samples(frame *out)
     out[n++] = eth(ip4(udp(data(dhcp, 253), 68, 67), 17, 1, 2), 0x0800);
     out[n++] = eth(ip4(data("\x08\0\0\0\0\1\0\1abcdefgh", 16), 1, 1, 2), 0x0800);
     out[n++] = eth(ip6(data("\x80\0\0\0\0\1\0\1abcdefgh", 16), 58, 1, 2), 0x86dd);
-    out[n++] = eth(ip4(ip6(udp(q, 53, 30006), 17, 2, 1), IP_PROTO_IP6, 2, 1), 0x0800);
-    out[n++] = eth(ip4(ip4(tcp(SSHD, 22, 30007, 0x18, "", 0), 6, 2, 1), IP_PROTO_IP4, 2, 1), 0x0800);
-    out[n++] = eth(ip6(ip6(udp(q, 53, 30008), 17, 2, 1), IP_PROTO_IP6, 2, 1), 0x86dd);
+    for (i = 0; i < N_TUNNELS; i++)
+        out[n++] = tunnels[i].wrap(tcp(SSHD, 22, 30100 + i, 0x18, "", 0), 2, 1);
     return n;
 }
 
@@ -351,18 +466,9 @@ static uint32_t rnd(void)
     return r;
 }
 
-/* GRE has over-reads of its own, in parse_gre(), that this does not cover. */
-static int is_gre(const frame *f)
-{
-    size_t i;
-    for (i = 14; i < 80 && i < f->n; i++)
-        if (f->b[i] == IP_PROTO_GRE) return 1;
-    return 0;
-}
-
 static void test_overreads(void)
 {
-    static frame s[16];
+    static frame s[16 + N_TUNNELS];
     size_t count = samples(s), i, cap;
     int it, k;
 
@@ -374,13 +480,11 @@ static void test_overreads(void)
         }
 
     /* Damaged headers, whole and cut off. */
-    for (it = 0; it < 30000; it++) {
+    for (it = 0; it < 60000; it++) {
         frame f = s[rnd() % count];
         size_t span = f.n - 14 < 80 ? f.n - 14 : 80;
         for (k = rnd() % 4; k >= 0; k--)
             f.b[14 + rnd() % span] = (rnd() & 1) ? rnd() : (rnd() & 1) ? 0xff : 0;
-        if (is_gre(&f))
-            continue;
         feed(&f, (rnd() & 1) ? f.n : rnd() % (f.n + 1));
     }
 }
@@ -393,7 +497,7 @@ static void init_prads(void)
 
     set_default_config_options(&config);
     config.ctf |= CO_ACK | CO_ICMP | CO_UDP | CO_DHCP;
-    parse_nets("0.0.0.0/0,::/0", network);
+    parse_nets("10.0.0.0/8,fd00::/8", network);
     if (load_servicefp_file(tcps, &config.sig_serv_tcp, 0) ||
         load_servicefp_file(tcpc, &config.sig_client_tcp, 0) ||
         load_servicefp_file(udps, &config.sig_serv_udp, 0)) {
