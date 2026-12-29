@@ -12,6 +12,7 @@
 #include "config.h"
 #include "sys_func.h"
 #include "assets.h"
+#include "cxt.h"
 #include "hs_engine.h"
 #include "servicefp/servicefp.h"
 #include "output-plugins/log.h"
@@ -183,7 +184,21 @@ static void rec_service(output_plugin *p, asset *a, serv_asset *s, connection *c
     snprintf(seen + strlen(seen), sizeof(seen) - strlen(seen), "%s:%s;",
              bdata(s->service), bdata(s->application));
 }
-static output_plugin recorder = { .service = rec_service };
+static void rec_os(output_plugin *p, asset *a, os_asset *o, connection *c)
+{
+    (void)p; (void)a; (void)o; (void)c;
+    snprintf(seen + strlen(seen), sizeof(seen) - strlen(seen), "os;");
+}
+static void rec_connection(output_plugin *p, connection *c, int mode)
+{
+    (void)p;
+    if (mode == CX_NEW)
+        snprintf(seen + strlen(seen), sizeof(seen) - strlen(seen), "%u>%u;",
+                 ntohs(c->s_port), ntohs(c->d_port));
+}
+static output_plugin recorder = {
+    .service = rec_service, .os = rec_os, .connection = rec_connection
+};
 
 /* ---- payload pointer and length --------------------------------------- */
 
@@ -383,7 +398,7 @@ static frame t_deep(frame f, int s, int d)
     return eth(f, 0x0800);
 }
 
-/* Fragments of the outer packet: more to come, or not the first */
+/* off: the flags and fragment offset field */
 static frame fragment(frame f, int off)
 {
     f.b[14 + 6] = off >> 8;
@@ -434,9 +449,58 @@ static void test_detection(void)
     CHECK(!asset_known(0xcb0000c9), "foreign gre endpoint");
 }
 
+static const char dns[] = "\x12\x34\x81\x80\0\1\0\0\0\0\0\0\1a\0\0\1\0\1";
+
+/*
+ * The data of a later fragment can look like anything, a transport header
+ * included.  Each of these does, and nothing may come of it but a connection
+ * without ports.
+ */
+static void test_fragments(void)
+{
+    static const struct { const char *name; int off; int header; } frags[] = {
+        { "whole",         0x0000, 1 },
+        { "whole, DF",     0x4000, 1 },
+        { "first",         0x2000, 1 },
+        { "middle",        0x20b9, 0 },
+        { "last",          0x00b9, 0 },
+        { "offset 1",      0x0001, 0 },
+        { "offset 0x1f00", 0x1f00, 0 },
+    };
+    size_t i;
+    int h = 60;
+    frame f;
+
+    for (i = 0; i < sizeof(frags) / sizeof(frags[0]); i++, h++) {
+#define FRAGMENT(proto, body, expected) \
+        seen[0] = '\0'; \
+        f = fragment(eth(ip4(body, proto, h, 1), 0x0800), frags[i].off); \
+        feed(&f, f.n); \
+        CHECK(strcmp(seen, frags[i].header ? expected : "0>0;") == 0, frags[i].name)
+
+        FRAGMENT(6, tcp(NONE, 1234, 80, 0x02, SYNOPTS, 20), "1234>80;os;");
+        h += 20;
+        FRAGMENT(17, udp(data(dns, sizeof(dns) - 1), 53, 1234),
+                 "53>1234;domain:DNS SQR No Error;os;");
+        h += 20;
+        FRAGMENT(1, data("\x08\0\0\0\0\1\0\1abcdefgh", 16), "0>0;os;");
+        h -= 40;
+    }
+
+    /* IPv6 has a header for it; fragments are not decoded, first or later. */
+    for (i = 0; i < 2; i++) {
+        uint8_t fh[8] = { 17, 0, i ? 5 : 0, i ? 0xc8 : 1, 0, 0, 0, 1 };
+        f = udp(data(dns, sizeof(dns) - 1), 53, 1234);
+        push(&f, fh, 8);
+        f = eth(ip6(f, 44, 60 + i, 1), 0x86dd);
+        seen[0] = '\0';
+        feed(&f, f.n);
+        CHECK(strcmp(seen, "0>0;") == 0, "ipv6 fragment");
+    }
+}
+
 static size_t samples(frame *out)
 {
-    static const char dns[] = "\x12\x34\x81\x80\0\1\0\0\0\0\0\0\1a\0\0\1\0\1";
     static uint8_t dhcp[260] = { 1, 1, 6 };
     frame q = data(dns, sizeof(dns) - 1);
     size_t n = 0, i;
@@ -526,6 +590,7 @@ int main(void)
     init_prads();
     test_lengths();
     test_detection();
+    test_fragments();
     test_overreads();
     if (failures) {
         fprintf(stderr, "%d packet check(s) failed\n", failures);

@@ -401,7 +401,14 @@ int prepare_ip4 (packetinfo *pi)
 
 void parse_ip4 (packetinfo *pi)
 {
-    switch (pi->ip4->ip_p) {
+    int proto = pi->ip4->ip_p;
+
+    /* Only the first fragment has a transport header.  There is no reassembly,
+     * so the others are tracked by address alone, like an unknown protocol. */
+    if (ntohs(pi->ip4->ip_off) & IP_OFFMASK)
+        proto = -1;
+
+    switch (proto) {
         case IP_PROTO_TCP:
             if (prepare_tcp(pi) != 0 || !pi->our)
                 break;
@@ -421,7 +428,7 @@ void parse_ip4 (packetinfo *pi)
         case IP_PROTO_IPIP:
         case IP_PROTO_IP6:
         case IP_PROTO_GRE:
-            parse_tunnel(pi, pi->ip4->ip_p, transport_header(pi));
+            parse_tunnel(pi, proto, transport_header(pi));
             break;
         default:
         prepare_other(pi);
@@ -501,14 +508,9 @@ static void parse_gre (packetinfo *pi, const uint8_t *start)
 /*
  * If proto, whose header is at start, is a tunnel, decode what is inside.
  * Returns whether it was one.
- *
- * There is no reassembly.  The first fragment of a tunnel packet has the inner
- * headers and is decoded; the others start somewhere in the middle, and are not.
  */
 int parse_tunnel (packetinfo *pi, uint8_t proto, const uint8_t *start)
 {
-    int later = pi->af == AF_INET && (ntohs(pi->ip4->ip_off) & IP_OFFMASK) != 0;
-
     switch (proto) {
         case IP_PROTO_IP4:
         case IP_PROTO_IPIP:
@@ -517,13 +519,11 @@ int parse_tunnel (packetinfo *pi, uint8_t proto, const uint8_t *start)
                 config.pr_s.ip4ip_recv++;
             else
                 config.pr_s.ip6ip_recv++;
-            if (!later)
-                parse_inner(pi, start, proto == IP_PROTO_IP6 ? AF_INET6 : AF_INET);
+            parse_inner(pi, start, proto == IP_PROTO_IP6 ? AF_INET6 : AF_INET);
             return 1;
         case IP_PROTO_GRE:
             config.pr_s.gre_recv++;
-            if (!later)
-                parse_gre(pi, start);
+            parse_gre(pi, start);
             return 1;
     }
     return 0;
