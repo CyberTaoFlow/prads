@@ -23,6 +23,7 @@
 
 extern globalconfig config;
 extern fmask network[];
+extern int nets;
 extern int n_outputs;
 extern output_plugin *log_output[];
 
@@ -45,6 +46,7 @@ static int failures;
 
 /* ---- guarded frames --------------------------------------------------- */
 
+#define HOME "10.0.0.0/8,fd00::/8"
 #define AREA 16384
 static uint8_t *area;
 
@@ -140,6 +142,14 @@ static frame gre(frame f, int flags, int version, int type, const char *opts, in
     return f;
 }
 
+/* A reply from 10.0.0.src, whose MAC is a1:0:0:0:0:src */
+static frame arp(int src)
+{
+    uint8_t h[28] = { 0, 1, 8, 0, 6, 4, 0, 2, 0xa1, 0, 0, 0, 0, src, 10, 0, 0, src,
+                      2, 0, 0, 0, 0, 1, 10, 0, 0, 1 };
+    return data(h, 28);
+}
+
 /* With the destination options that Linux tunnels add by default */
 static frame encaplimit(frame f, int proto)
 {
@@ -196,8 +206,14 @@ static void rec_connection(output_plugin *p, connection *c, int mode)
         snprintf(seen + strlen(seen), sizeof(seen) - strlen(seen), "%u>%u;",
                  ntohs(c->s_port), ntohs(c->d_port));
 }
+static void rec_arp(output_plugin *p, asset *a)
+{
+    (void)p;
+    snprintf(seen + strlen(seen), sizeof(seen) - strlen(seen), "arp:%08x-%02x%02x;",
+             ntohl(IP4ADDR(&a->ip_addr)), a->mac_addr[0], a->mac_addr[5]);
+}
 static output_plugin recorder = {
-    .service = rec_service, .os = rec_os, .connection = rec_connection
+    .arp = rec_arp, .service = rec_service, .os = rec_os, .connection = rec_connection
 };
 
 /* ---- payload pointer and length --------------------------------------- */
@@ -499,6 +515,91 @@ static void test_fragments(void)
     }
 }
 
+static void test_arp(void)
+{
+    static const struct { const char *name; int at, value; } bad[] = {
+        { "arp request", 7, 1 }, { "arp hardware length", 4, 8 },
+        { "arp protocol length", 5, 16 }, { "arp foreign", 14, 11 },
+    };
+    size_t i, cap;
+    frame f = eth(arp(200), 0x0806);
+
+    seen[0] = '\0';
+    for (cap = 0; cap < f.n; cap++)
+        feed(&f, cap);
+    CHECK(seen[0] == '\0', "arp cut off");
+    feed(&f, f.n);
+    CHECK(strcmp(seen, "arp:0a0000c8-a1c8;") == 0, "arp");
+
+    seen[0] = '\0';
+    f = vlan(arp(201), 0x0806);
+    feed(&f, f.n);
+    CHECK(strcmp(seen, "arp:0a0000c9-a1c9;") == 0, "arp vlan");
+
+    seen[0] = '\0';
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        f = arp(210 + i);
+        f.b[bad[i].at] = bad[i].value;
+        f = eth(f, 0x0806);
+        feed(&f, f.n);
+        CHECK(seen[0] == '\0', bad[i].name);
+    }
+}
+
+/* The networks go right up to the guard page, like the frames. */
+static fmask *home_nets(const char *s)
+{
+    fmask *n = (fmask *)(area + AREA) - MAX_NETS;
+    memset(n, 0, MAX_NETS * sizeof(*n));
+    nets = 0;
+    parse_nets(s, n);
+    return n;
+}
+
+static void test_nets(void)
+{
+    static const char *bad[] = {
+        "/33", "/4294967295", "/-1", "/", "/x", "/255.255.0.300",
+    }, *bad6[] = {
+        "/129", "/1000", "/-1", "/", "/x", "/ffff::fffff",
+    };
+    char s[4096];
+    size_t i, len;
+    fmask *n;
+
+    for (i = len = 0; i < MAX_NETS + 10; i++) {
+        len += snprintf(s + len, sizeof(s) - len, "%s10.%zu.0.0/16", i ? "," : "", i);
+        if (i + 1 >= MAX_NETS - 1) {
+            n = home_nets(s);
+            CHECK((size_t)nets == (i + 1 < MAX_NETS ? i + 1 : MAX_NETS), "number of nets");
+            CHECK(ntohl(IP4ADDR(&n[nets - 1].addr)) == 0x0a000000u + ((nets - 1) << 16), "last net");
+        }
+    }
+
+    n = home_nets("10.0.0.0/8 ,10.0.0.0/255.128.0.0 ,10.0.0.1/ 32,0.0.0.0/0\r");
+    CHECK(nets == 4, "ipv4 masks");
+    CHECK(ntohl(IP4ADDR(&n[0].mask)) == 0xff000000, "/8");
+    CHECK(ntohl(IP4ADDR(&n[1].mask)) == 0xff800000, "/255.128.0.0");
+    CHECK(ntohl(IP4ADDR(&n[2].mask)) == 0xffffffff, "/32");
+    CHECK(IP4ADDR(&n[3].mask) == 0, "/0");
+    n = home_nets("fd00::1/128 ,fd00::/ffff:ffff:ffff:ffff:: ,::/0\r");
+    CHECK(nets == 3, "ipv6 masks");
+    CHECK(n[0].mask64[0] == UINT64_MAX && n[0].mask64[1] == UINT64_MAX, "/128");
+    CHECK(n[1].mask64[0] == UINT64_MAX && n[1].mask64[1] == 0, "/64");
+    CHECK(n[2].mask64[0] == 0 && n[2].mask64[1] == 0, "/0");
+
+    /* Parsing stops at a bad one, and keeps those before it. */
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        snprintf(s, sizeof(s), "10.0.0.0/8,10.0.0.0%s,10.0.0.0/8", bad[i]);
+        home_nets(s);
+        CHECK(nets == 1, bad[i]);
+        snprintf(s, sizeof(s), "10.0.0.0/8,fd00::%s,10.0.0.0/8", bad6[i]);
+        home_nets(s);
+        CHECK(nets == 1, bad6[i]);
+    }
+    parse_nets(HOME, network);
+}
+
 static size_t samples(frame *out)
 {
     static uint8_t dhcp[260] = { 1, 1, 6 };
@@ -515,6 +616,7 @@ static size_t samples(frame *out)
     out[n++] = eth(ip4(udp(data(dhcp, 253), 68, 67), 17, 1, 2), 0x0800);
     out[n++] = eth(ip4(data("\x08\0\0\0\0\1\0\1abcdefgh", 16), 1, 1, 2), 0x0800);
     out[n++] = eth(ip6(data("\x80\0\0\0\0\1\0\1abcdefgh", 16), 58, 1, 2), 0x86dd);
+    out[n++] = eth(arp(1), 0x0806);
     for (i = 0; i < N_TUNNELS; i++)
         out[n++] = tunnels[i].wrap(tcp(SSHD, 22, 30100 + i, 0x18, "", 0), 2, 1);
     return n;
@@ -561,7 +663,8 @@ static void init_prads(void)
 
     set_default_config_options(&config);
     config.ctf |= CO_ACK | CO_ICMP | CO_UDP | CO_DHCP;
-    parse_nets("10.0.0.0/8,fd00::/8", network);
+    config.cof |= CS_ARP;
+    parse_nets(HOME, network);
     if (load_servicefp_file(tcps, &config.sig_serv_tcp, 0) ||
         load_servicefp_file(tcpc, &config.sig_client_tcp, 0) ||
         load_servicefp_file(udps, &config.sig_serv_udp, 0)) {
@@ -591,6 +694,8 @@ int main(void)
     test_lengths();
     test_detection();
     test_fragments();
+    test_arp();
+    test_nets();
     test_overreads();
     if (failures) {
         fprintf(stderr, "%d packet check(s) failed\n", failures);

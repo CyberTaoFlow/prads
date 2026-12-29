@@ -23,6 +23,7 @@
 
 /*  I N C L U D E S  *********************************************************/
 #ifdef __APPLE__
+#include <ctype.h>
 #include <sys/malloc.h>
 #elseif !defined(__FreeBSD__)
 #include <malloc.h>
@@ -607,7 +608,12 @@ void parse_arp (packetinfo *pi)
     config.pr_s.arp_recv++;
     if (!IS_CSSET(&config,CS_ARP)) return;
     pi->af = AF_INET;
+    if (!have_bytes(pi, pi->packet + pi->eth_hlen, sizeof(ether_arp)))
+        return;
     pi->arph = (ether_arp *) (pi->packet + pi->eth_hlen);
+    /* ether_arp has the addresses where they are for MAC and IPv4 only */
+    if (pi->arph->ea_hdr.ar_hln != MAC_ADDR_LEN || pi->arph->ea_hdr.ar_pln != 4)
+        return;
 
     if (ntohs(pi->arph->ea_hdr.ar_op) == ARPOP_REPLY) {
         if (filter_packet(pi->af, &pi->arph->arp_spa)) {
@@ -914,23 +920,31 @@ int parse_network (char *net_s, struct in6_addr *network)
     return type;
 }
 
+/* Returns -1 if f is not a netmask or prefix length for an address of type. */
 int parse_netmask (char *f, int type, struct in6_addr *netmask)
 {
     char *t;
     uint32_t mask;
     char output[MAX_NETS];
+
+    // "10.0.0.0/8 ,..." or a config file with DOS line endings
+    for (t = f + strlen(f); t > f && isspace((unsigned char)t[-1]); )
+        *--t = '\0';
     // parse netmask into host order
     if (type == AF_INET && (t = strchr(f, '.')) > f && t-f < 4) {
         // full ipv4 netmask : dotted quads
-        inet_pton(type, f, &IP4ADDR(netmask));
+        if (inet_pton(type, f, &IP4ADDR(netmask)) != 1)
+            return -1;
         dlog("mask 4 %s \t-> 0x%08x\n", f, IP4ADDR(netmask));
     } else if (type == AF_INET6 && NULL != (t = strchr(f, ':'))) {
         // full ipv6 netmasĸ
         dlog("mask 6 %s\n", f);
-        inet_pton(type, f, netmask);
+        if (inet_pton(type, f, netmask) != 1)
+            return -1;
     } else {
         // cidr form
-        sscanf(f, "%u", &mask);
+        if (sscanf(f, "%u", &mask) != 1 || mask > (type == AF_INET ? 32 : 128))
+            return -1;
         dlog("cidr  %u \t-> ", mask);
         if (type == AF_INET) {
             uint32_t shift = 32 - mask;
@@ -989,6 +1003,10 @@ void parse_nets(const char *s_net, fmask *network)
     strncpy(snet, s_net, len);
     f = snet;
     while (f && 0 != (p = strchr(f, '/'))) {
+        if (i == MAX_NETS) {
+            elog("Max networks reached, stopped parsing at %d nets.\n", i);
+            goto nets_end;
+        }
         // convert network address
         *p = '\0';
         type = parse_network(f, &network6);
@@ -1002,7 +1020,10 @@ void parse_nets(const char *s_net, fmask *network)
         if (p) {
             *p = '\0';
         }
-        parse_netmask(f, type, &netmask6);
+        if (parse_netmask(f, type, &netmask6) != 0) {
+            elog("Invalid netmask /%s, stopped parsing at %d nets.\n", f, i);
+            goto nets_end;
+        }
 
         // poke in the gathered information
         switch (type) {
@@ -1019,12 +1040,6 @@ void parse_nets(const char *s_net, fmask *network)
         }
 
         nets = ++i;
-
-        if (i > MAX_NETS) {
-            elog("Max networks reached, stopped parsing at %d nets.\n", i-1);
-            goto nets_end;
-        }
-
 
         // continue parsing at p, which might point to another network range
         f = p;
