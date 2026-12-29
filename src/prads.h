@@ -805,13 +805,13 @@ typedef struct _prads_stat {
 } prads_stat;
 
 
-#ifdef NO_VECTOR_TYPES
 typedef struct _fmask {
     int type;
-    struct in6_addr addr;
+    struct in6_addr addr;       /* network order, both */
     struct in6_addr mask;
 } fmask;
-#else
+
+#ifndef NO_VECTOR_TYPES
 // vector types :-)
 typedef int v4si __attribute__((vector_size(16)));
 typedef union _i4vector {
@@ -821,20 +821,6 @@ typedef union _i4vector {
     uint32_t w[4];
     uint16_t s[8];
 } ip6v;
-typedef struct _fmask { 
-    int type;
-    union {
-        v4si addr_v;
-        struct in6_addr addr;
-        uint64_t addr64[2];
-    };
-    union {
-        v4si mask_v;
-        struct in6_addr mask;
-        uint64_t mask64[2];
-    };
-} fmask;
-
 #endif
 
 #define IS_COSET(config, flags) (((config)->ctf & (flags)) == (flags))

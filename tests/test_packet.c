@@ -584,9 +584,7 @@ static void test_nets(void)
     CHECK(IP4ADDR(&n[3].mask) == 0, "/0");
     n = home_nets("fd00::1/128 ,fd00::/ffff:ffff:ffff:ffff:: ,::/0\r");
     CHECK(nets == 3, "ipv6 masks");
-    CHECK(n[0].mask64[0] == UINT64_MAX && n[0].mask64[1] == UINT64_MAX, "/128");
-    CHECK(n[1].mask64[0] == UINT64_MAX && n[1].mask64[1] == 0, "/64");
-    CHECK(n[2].mask64[0] == 0 && n[2].mask64[1] == 0, "/0");
+    CHECK(ntohl(IP6ADDR1(&n[1].mask)) == 0xffffffff && IP6ADDR2(&n[1].mask) == 0, "/ffff:ffff:ffff:ffff::");
 
     /* Parsing stops at a bad one, and keeps those before it. */
     for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
@@ -597,6 +595,79 @@ static void test_nets(void)
         home_nets(s);
         CHECK(nets == 1, bad6[i]);
     }
+    parse_nets(HOME, network);
+}
+
+/* Is a packet from this address taken to be from one of our networks? */
+static int ours(int af, const uint8_t *src)
+{
+    int rc;
+    frame f = udp(NONE, 1, 2);
+    if (af == AF_INET) {
+        f = eth(ip4(f, 17, 1, 2), 0x0800);
+        memcpy(f.b + 14 + 12, src, 4);
+    } else {
+        f = eth(ip6(f, 17, 1, 2), 0x86dd);
+        memcpy(f.b + 14 + 8, src, 16);
+    }
+    return prep(&f, f.n, &rc).our;
+}
+
+/*
+ * For every prefix length: a network, given by some address in it, has that
+ * address, and one that differs in a single bit if and only if that bit comes
+ * after the prefix.
+ */
+static void test_home(int af, const uint8_t *addr)
+{
+    const int bits = af == AF_INET ? 32 : 128;
+    char s[2 * INET6_ADDRSTRLEN], a[INET6_ADDRSTRLEN], m[INET6_ADDRSTRLEN], name[64];
+    uint8_t mask[16], x[16];
+    int len, bit, form;
+
+    inet_ntop(af, addr, a, sizeof(a));
+    for (len = 0; len <= bits; len++)
+        for (form = 0; form < 2; form++) {
+            memset(mask, 0, sizeof(mask));
+            for (bit = 0; bit < len; bit++)
+                mask[bit / 8] |= 0x80 >> bit % 8;
+            inet_ntop(af, mask, m, sizeof(m));
+            if (form)
+                snprintf(s, sizeof(s), "%s/%s", a, m);
+            else
+                snprintf(s, sizeof(s), "%s/%d", a, len);
+            nets = 0;
+            parse_nets(s, network);
+            CHECK(nets == 1 && ours(af, addr), s);
+            for (bit = 0; bit < bits; bit++) {
+                memcpy(x, addr, bits / 8);
+                x[bit / 8] ^= 0x80 >> bit % 8;
+                snprintf(name, sizeof(name), "/%d%s, bit %d", len, form ? " as mask" : "", bit);
+                CHECK(ours(af, x) == (bit >= len), name);
+            }
+        }
+}
+
+static void test_filter(void)
+{
+    static const uint8_t a4[4] = { 172, 21, 254, 137 }, b4[4] = { 192, 168, 0, 1 },
+        a6[16] = { 0x20, 1, 0xd, 0xb8, 0x85, 0xa3, 0x13, 0x37, 0x8a, 0x2e, 3, 0x70, 0x73, 0x34, 0xc, 0xa7 },
+        b6[16] = { 0xfd, 0, 0, 1, 0, 2, [15] = 1 },
+        c6[16] = { 0xfd, 0, 0, 1, 0, 3, [15] = 1 };
+
+    test_home(AF_INET, a4);
+    test_home(AF_INET6, a6);
+
+    /* Any one of several networks will do, but only one of the same kind. */
+    parse_nets("10.0.0.0/8,fd00:1:1::/48,192.168.0.0/16,fd00:1:2::/48", network);
+    CHECK(ours(AF_INET, b4) && !ours(AF_INET, a4), "one of several");
+    CHECK(ours(AF_INET6, b6) && !ours(AF_INET6, c6) && !ours(AF_INET6, a6), "one of several, ipv6");
+    nets = 0;
+    parse_nets("0.0.0.0/0", network);
+    CHECK(ours(AF_INET, a4) && !ours(AF_INET6, a6), "all of ipv4 only");
+    nets = 0;
+    parse_nets("::/0", network);
+    CHECK(!ours(AF_INET, a4) && ours(AF_INET6, a6), "all of ipv6 only");
     parse_nets(HOME, network);
 }
 
@@ -696,6 +767,7 @@ int main(void)
     test_fragments();
     test_arp();
     test_nets();
+    test_filter();
     test_overreads();
     if (failures) {
         fprintf(stderr, "%d packet check(s) failed\n", failures);

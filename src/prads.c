@@ -99,7 +99,7 @@ void parse_nets(const char *s_net, fmask *network);
 
 void udp_guess_direction(packetinfo *pi);
 void set_pkt_end_ptr (packetinfo *pi);
-inline int filter_packet(const int af, void *ip);
+static int filter_packet(const int af, void *ip);
 
 /* F U N C T I O N S  ********************************************************/
 
@@ -144,19 +144,25 @@ void got_packet(u_char * useless, const struct pcap_pkthdr *pheader,
     return;
 }
 
+static int in_net6 (const struct in6_addr *ip, const fmask *net)
+{
+    int i;
+
+    for (i = 0; i < 4; i++)
+        if ((ip->s6_addr32[i] ^ net->addr.s6_addr32[i]) & net->mask.s6_addr32[i])
+            return 0;
+    return 1;
+}
+
 /* does this ip belong to our network? do we care about the packet?
  *
- * unfortunately pcap sends us packets in host order
  * Return value: boolean
  */
-inline int filter_packet(const int af, void *ipptr)
+static int filter_packet(const int af, void *ipptr)
 //const struct in6_addr *ip_s)
 {
-    ip6v ip_vec;
-    ip6v t;
-
     int i, our = 0;
-    char output[INET_ADDRSTRLEN + 1];
+    char output[INET6_ADDRSTRLEN];
     switch (af) {
         case AF_INET:
         {
@@ -187,68 +193,24 @@ inline int filter_packet(const int af, void *ipptr)
         break;
         case AF_INET6:
         {
-            /* 32-bit comparison of ipv6 nets.
-             * can do better here by using 64-bit or SIMD instructions
-             * this code needs more thought and work
-             *
-             *
-             * PS: use same code for ipv4 - 0 bytes and SIMD doesnt care*/
+            struct in6_addr ip;
 
-            // copy the in6_addr pointed to by ipptr into the vector. grr!
-            memcpy(&ip_vec.ip6,ipptr, sizeof(struct in6_addr));
+            // may not be aligned in the packet
+            memcpy(&ip, ipptr, sizeof(ip));
             for (i = 0; i < MAX_NETS && i < nets; i++) {
-                if(network[i].type != AF_INET6)
+                if (network[i].type != AF_INET6)
                     continue;
 #ifdef DEBUG_PACKET
-                struct in6_addr tmp_netmask;
-
-                IP6ADDR0(&tmp_netmask) = htonl(IP6ADDR0(&network[i].mask));
-                IP6ADDR1(&tmp_netmask) = htonl(IP6ADDR1(&network[i].mask));
-                IP6ADDR2(&tmp_netmask) = htonl(IP6ADDR2(&network[i].mask));
-                IP6ADDR3(&tmp_netmask) = htonl(IP6ADDR3(&network[i].mask));
-
                 u_ntop(network[i].addr, af, output);
                 dlog("net:  %s\n", output);
-                u_ntop(tmp_netmask, af, output);
+                u_ntop(network[i].mask, af, output);
                 dlog("mask: %s\n", output);
-                u_ntop(ip_vec.ip6, af, output);
+                u_ntop(ip, af, output);
                 dlog("ip: %s\n", output);
 #endif
-                if (network[i].type == AF_INET6) {
-#if(1)
-                /* apologies for the uglyness */
-#ifdef HAVE_SSE2
-#define compare128(x,y) __builtin_ia32_pcmpeqd128((x), (y))
-                    // the builtin is only available on sse2! 
-                    t.v = __builtin_ia32_pcmpeqd128(
-                      ip_vec.v & network[i].mask_v,
-                      network[i].addr_v);
-                    if (t.i[0] & t.i[1])
-#else
-#define compare128(x,y) memcmp(&(x),&(y),16)
-                    t.v = ip_vec.v & network[i].mask_v;
-                    // xor(a,b) == 0 iff a==b
-                    if (!( (t.i[0] ^ network[i].addr64[0]) & 
-                           (t.i[1] ^ network[i].addr64[1]) ))
-#endif
-                    {
-                        our = 1;
-                        break;
-                    }
-
-#else
-                    if ((ip_s.__u6_addr.__u6_addr32[0] & network[i].mask.__u6_addr.__u6_addr32[0])
-                        == network[i].addr.__u6_addr.__u6_addr32[0]
-                        && (ip_s.__u6_addr.__u6_addr32[1] & network[i].mask.__u6_addr.__u6_addr32[1])
-                        == network[i].addr.__u6_addr.__u6_addr32[1]
-                        && (ip_s.__u6_addr.__u6_addr32[2] & network[i].mask.__u6_addr.__u6_addr32[2])
-                        == network[i].addr.__u6_addr.__u6_addr32[2]
-                        && (ip_s.__u6_addr.__u6_addr32[3] & network[i].mask.__u6_addr.__u6_addr32[3])
-                        == network[i].addr.__u6_addr.__u6_addr32[3]) {
-                        our = 1;
-                        break;
-                    }
-#endif
+                if (in_net6(&ip, &network[i])) {
+                    our = 1;
+                    break;
                 }
             }
         }
@@ -260,9 +222,9 @@ inline int filter_packet(const int af, void *ipptr)
     }
 #ifdef DEBUG
     if (af == AF_INET6){
-        inet_ntop(af, (struct in6addr*) ipptr, output, MAX_NETS);
+        inet_ntop(af, (struct in6addr*) ipptr, output, sizeof(output));
     }else{
-        inet_ntop(af, (uint32_t*)ipptr, output, MAX_NETS);
+        inet_ntop(af, (uint32_t*)ipptr, output, sizeof(output));
     }
     if (our){
         vlog(0x2, "Address %s is in our network.\n", output);
@@ -930,7 +892,7 @@ int parse_netmask (char *f, int type, struct in6_addr *netmask)
     // "10.0.0.0/8 ,..." or a config file with DOS line endings
     for (t = f + strlen(f); t > f && isspace((unsigned char)t[-1]); )
         *--t = '\0';
-    // parse netmask into host order
+    // parse netmask into network order, like the addresses in packets
     if (type == AF_INET && (t = strchr(f, '.')) > f && t-f < 4) {
         // full ipv4 netmask : dotted quads
         if (inet_pton(type, f, &IP4ADDR(netmask)) != 1)
@@ -970,12 +932,6 @@ int parse_netmask (char *f, int type, struct in6_addr *netmask)
             inet_ntop(type, &IP4ADDR(netmask), output, MAX_NETS);
             dlog("mask: %s\n", output);
 #endif
-            // pcap packets are in host order.
-            IP6ADDR0(netmask) = ntohl(IP6ADDR0(netmask));
-            IP6ADDR1(netmask) = ntohl(IP6ADDR1(netmask));
-            IP6ADDR2(netmask) = ntohl(IP6ADDR2(netmask));
-            IP6ADDR3(netmask) = ntohl(IP6ADDR3(netmask));
-
         }
     }
     return 0;
