@@ -281,10 +281,13 @@ void ndpi_engine_process_packet(struct _globalconfig *conf, packetinfo *pi)
     uint64_t ts_ms = (uint64_t)pi->pheader->ts.tv_sec * 1000ULL
                    + (uint64_t)pi->pheader->ts.tv_usec / 1000ULL;
 
-    /* Direction hint */
+    /* Direction hint, in line with the connection we report this under.  nDPI
+     * takes who is the client from the first one it gets.  pi->sc is not set
+     * for the first packet of a connection, which counts as the client's. */
     struct ndpi_flow_input_info finfo;
     memset(&finfo, 0, sizeof(finfo));
-    finfo.in_pkt_dir = (pi->sc == SC_CLIENT) ? 0 : 1;
+    finfo.in_pkt_dir = pi->sc == SC_SERVER ? NDPI_IN_PKT_DIR_S_TO_C
+                                           : NDPI_IN_PKT_DIR_C_TO_S;
     /* prads always tracks flows from the SYN — tell nDPI we saw the
      * beginning so it can properly parse TLS ClientHello metadata
      * (SNI, JA4).  The old (pkt_count <= 1) test was always 0 for TCP
