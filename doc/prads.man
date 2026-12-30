@@ -57,7 +57,7 @@ OPTIONS
  -C <dir>        Chroot into <dir> before dropping privs.
  -XFRMSAK        Flag picker: X - clear flags, F:FIN, R:RST, M:MAC, S:SYN, A:ACK, K:SYNACK
  -UTtI           Service checks: U:UDP, T:TCP-server, I:ICMP, t:TCP-cLient
- -P              DHCP fingerprinting. Matches are logged as service DHCP.
+ -P              DHCP fingerprinting. Logged as service DHCP.
  -s <snaplen>    Dump <snaplen> bytes of each payload.
  -v              Verbose output - repeat for more verbosity.
  -q              Quiet - try harder not to produce output.

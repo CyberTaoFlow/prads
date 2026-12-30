@@ -80,7 +80,8 @@ void stdout_os (output_plugin *unused, asset *main, os_asset *os, connection* c)
     if (os->raw_fp != NULL) {
         printf("%s]", (char *)bdata(os->raw_fp));
         if (os->detection == CO_DHCP)
-            printf(",[%s:%s]", os->fp.os, os->fp.desc);
+            printf(",[%s:%s]", os->fp.os ? os->fp.os : "unknown",
+                   os->fp.desc ? os->fp.desc : "unknown");
     } else {
         bstring b = gen_fp_tcp(&os->fp, os->uptime, os->detection);
         os->raw_fp = b;

@@ -239,6 +239,21 @@ instead of commas. The asset is the address that the client gets, even though
 it sends from 0.0.0.0 until it has it. That also makes the community ID of
 these messages the same for all clients.
 
+A client that is not in `dhcp.fp` is logged as `unknown:unknown`, up to 64
+different ones for each address:
+
+```text
+10.0.0.23,0,0,17,DHCP,[3:64:53-61-50-54-57-60-55-255:1-3-6-15-26-28-51-58-59-43:android-dhcp-9:unknown:unknown],0,1700000062,1:t9O1j0qj71O4wJM7gnaHtgmfev8=
+```
+
+The field before `unknown` is the vendor string, and often names the system.
+The client can put anything in there, so characters that have a meaning in the
+log, and those that are not printable ASCII, appear as `%` and two hex digits.
+To add the client to `dhcp.fp`, copy the part between the brackets, change each
+`-` in the third and fourth field to a comma, undo any `%`, and replace
+`unknown:unknown` with the name and version of the system. This does not work
+if the vendor string has a colon (`%3A`), as `dhcp.fp` cannot hold one.
+
 Let it sniff your network for a while and you will be able to do anomaly
 detection.
 

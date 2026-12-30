@@ -240,7 +240,7 @@ if(PRADS_BUILD_TESTS)
 
     # DHCP option parser bounds.  Buffers end at an unmapped page, so an
     # over-read fails the test even in a build without sanitizers.
-    add_executable(test_dhcp tests/test_dhcp.c src/dhcp.c)
+    add_executable(test_dhcp tests/test_dhcp.c src/dhcp.c src/bstrlib.c)
     target_include_directories(test_dhcp PRIVATE
         src/ ${HS_INCLUDE_DIRS} ${PCRE2_INCLUDE_DIRS})
     add_test(NAME dhcp COMMAND test_dhcp)

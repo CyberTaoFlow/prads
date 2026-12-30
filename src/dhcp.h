@@ -106,21 +106,27 @@ int load_dhcp_sigs(const char *file, dhcp_fp_entry **dhcpsp[], int hashsize);
  * success the caller owns fp->vc (may be NULL) and must free() it. */
 int dhcp_parse(const uint8_t *payload, size_t len, dhcp_fp_entry *fp);
 
-/* What a packet says about the client that sent it. */
+/* The fingerprint of one packet */
+typedef struct _dhcp_match {
+    const dhcp_fp_entry *sig;       /* NULL if unknown.  The table owns it. */
+    bstring fp;                     /* for the log */
+    uint8_t ttl;
+} dhcp_match;
+
+/* What we know about a client, once it has an address */
 typedef struct _dhcp_client {
     uint32_t addr;                  /* network order, 0 if it has none yet */
-    int n;                          /* number of matches */
-    struct {
-        const dhcp_fp_entry *sig;   /* the signature table owns it */
-        uint8_t ttl;                /* of the packet that matched */
-    } match[2];
+    int n;                          /* 0 if it has no address */
+    dhcp_match match[2];
 } dhcp_client;
 
 /* Looks up the packet, and fills in *client.  A client has no address when it
- * sends its first message, a DISCOVER.  The match for that is kept until the
- * REQUEST that follows, and returned along with the one for the REQUEST.
- * Returns the signature that matches this packet, or NULL. */
+ * sends its first message, a DISCOVER.  The fingerprint of that is kept until
+ * the REQUEST that follows, and returned along with that of the REQUEST.
+ * Returns the signature that matches this packet, or NULL.  Call
+ * dhcp_client_free() on the client in any case. */
 dhcp_fp_entry *dhcp_fingerprint(packetinfo *pi, dhcp_client *client);
+void dhcp_client_free(dhcp_client *client);
 void print_data(const uint8_t* data, uint16_t dlen);
 void print_dhcp_sig(dhcp_fp_entry * e);
 void dump_dhcp_sigs(dhcp_fp_entry *mysig[], int max);

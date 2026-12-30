@@ -142,6 +142,7 @@ static void test_framing(void)
 }
 
 static dhcp_client client;
+#define FP(i) bdatae(client.match[i].fp, "")
 
 /* Drive dhcp_fingerprint() the way prads does. */
 static dhcp_fp_entry *fingerprint(const uint8_t *opts, size_t n, uint32_t plen)
@@ -155,6 +156,7 @@ static dhcp_fp_entry *fingerprint(const uint8_t *opts, size_t n, uint32_t plen)
     pi.payload = message(opts, n);
     pi.end_ptr = area + AREA;
     pi.plen = plen;
+    dhcp_client_free(&client);
     return dhcp_fingerprint(&pi, &client);
 }
 
@@ -211,6 +213,59 @@ static void test_lookup(void)
 
 #define IP(a, b, c, d) htonl((uint32_t)(a) << 24 | (b) << 16 | (c) << 8 | (d))
 
+/* What goes in the log, for a client that has an address. */
+static void test_log(void)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    uint8_t o[600];
+    char want[2000], *w;
+    size_t i, n;
+    static ip4_header ip4;
+    packetinfo pi;
+
+    memset(&pi, 0, sizeof(pi));
+    ip4.ip_src = IP(10,0,0,1);
+    ip4.ip_ttl = 200;
+    pi.af = AF_INET;
+    pi.ip4 = &ip4;
+    pi.end_ptr = area + AREA;
+#define LOG(opts, len) (pi.payload = message((const uint8_t *)opts, len), dhcp_client_free(&client), \
+                        dhcp_fingerprint(&pi, &client), client.n == 1 ? FP(0) : "")
+
+    LOG("", 0);     /* picks up what test_lookup() left for this client */
+    CHECK(!strcmp(LOG("\x35\1\3\x37\3\1\3\6\x3c\7MSFT 98\xff", 18),
+                  "3:200:53-55-60-255:1-3-6:MSFT 98"), "log");
+    CHECK(client.match[0].sig == NULL, "log");
+    CHECK(!strcmp(LOG("", 0), "0:200:.:.:."), "log nothing");
+    CHECK(!strcmp(LOG("\x3c\0", 2), "0:200:60:.:."), "log empty vendor");
+    CHECK(!strcmp(LOG("\x3c\2\0a", 4), "0:200:60:.:."), "log empty vendor");
+
+    /* The vendor string is up to the client.  Nothing in it may end the field,
+     * the column or the line, or read as an escape. */
+    o[0] = 60; o[1] = 255;
+    w = want + sprintf(want, "0:200:60:.:");
+    for (i = 1; i <= 255; i++) {
+        o[1 + i] = i;
+        if (i >= 32 && i < 127 && i != ',' && i != ':' && i != '[' && i != ']' && i != '"' && i != '%') {
+            *w++ = i;
+        } else {
+            *w++ = '%'; *w++ = hex[i >> 4]; *w++ = hex[i & 15];
+        }
+    }
+    *w = '\0';
+    CHECK(!strcmp(LOG(o, 257), want), "log vendor");
+
+    /* The longest there is */
+    for (n = i = 0; i < 126; i++) { o[n++] = 200; o[n++] = 0; }
+    o[n++] = 55; o[n++] = 255; memset(o + n, 201, 255); n += 255;
+    w = want + sprintf(want, "0:200:");
+    for (i = 0; i < 126; i++) w += sprintf(w, "200-");
+    w += sprintf(w, "55:");
+    for (i = 0; i < 255; i++) w += sprintf(w, "%s201", i ? "-" : "");
+    sprintf(w, ":.");
+    CHECK(!strcmp(LOG(o, n), want), "log long");
+}
+
 /* A message from a client: who it is, and the three places an address can be. */
 static int ask(int type, uint32_t xid, int mac, uint32_t src, uint32_t ci, uint32_t req)
 {
@@ -230,6 +285,7 @@ static int ask(int type, uint32_t xid, int mac, uint32_t src, uint32_t ci, uint3
     pi.ip4 = &ip4;
     pi.payload = p;
     pi.end_ptr = area + AREA;
+    dhcp_client_free(&client);
     dhcp_fingerprint(&pi, &client);
     return client.n;
 }
@@ -263,10 +319,12 @@ static void test_client(void)
     }
 
     /* The match for a DISCOVER comes back once, with the REQUEST. */
-    CHECK(ask(1, 7, 1, 0, 0, b) == 1 && client.addr == 0, "discover");
+    CHECK(ask(1, 7, 1, 0, 0, b) == 0 && client.addr == 0, "discover");
     CHECK(ask(3, 7, 1, 0, 0, a) == 2 && client.addr == a, "discover, request");
     CHECK(client.match[0].sig == &disc && client.match[0].ttl == 61, "discover, request");
     CHECK(client.match[1].sig == &req && client.match[1].ttl == 63, "discover, request");
+    CHECK(!strcmp(FP(0), "1:61:53-12-50-255:.:."), "discover, request");
+    CHECK(!strcmp(FP(1), "3:63:53-12-50-255:.:."), "discover, request");
     CHECK(ask(3, 7, 1, 0, 0, a) == 1 && client.match[0].sig == &req, "request again");
 
     /* It belongs to one exchange of one client. */
@@ -275,18 +333,22 @@ static void test_client(void)
     CHECK(ask(3, 7, 2, 0, 0, a) == 1, "other client");
     CHECK(ask(3, 7, 1, 0, 0, a) == 2, "others in between");
 
-    /* The REQUEST does not need a match of its own. */
+    /* It makes no difference if either of them is unknown. */
     config.sig_dhcp[DHCP_SIGHASH(3, 4) % config.sig_hashsize] = NULL;
     ask(1, 9, 1, 0, 0, 0);
-    CHECK(ask(3, 9, 1, 0, 0, a) == 1 && client.match[0].sig == &disc, "discover only");
-    CHECK(ask(3, 9, 1, 0, 0, a) == 0 && client.addr == a, "no match");
+    CHECK(ask(3, 9, 1, 0, 0, a) == 2 && client.match[0].sig == &disc, "unknown request");
+    CHECK(client.match[1].sig == NULL && client.addr == a, "unknown request");
+    config.sig_dhcp[DHCP_SIGHASH(1, 4) % config.sig_hashsize] = NULL;
+    ask(1, 9, 1, 0, 0, 0);
+    CHECK(ask(3, 9, 1, 0, 0, a) == 2 && client.match[0].sig == NULL, "both unknown");
+    CHECK(!strcmp(FP(0), "1:61:53-12-50-255:.:."), "both unknown");
 
     /* Not even if they end up in the same slot, which some of these do. */
     for (i = 0; i < 256 * 8; i++) {
         if ((i & 0xff) == 1) continue;
         ask(1, 100 + (i >> 8), 1, 0, 0, 0);
         ask(3, 100 + (i >> 8), i & 0xff, 0, 0, a);
-        CHECK(client.n == 0, "same slot");
+        CHECK(client.n == 1, "same slot");
     }
 
     /* Many at once: a slot is lost to a newer client, but never mixed up. */
@@ -294,9 +356,9 @@ static void test_client(void)
         ask(1, i, i & 0xff, 0, 0, 0);
     for (i = 0; i < 5000; i++) {
         ask(3, i, (i & 0xff) ^ 1, 0, 0, a);
-        CHECK(client.n == 0, "crowd");
+        CHECK(client.n == 1, "crowd");
     }
-    CHECK(ask(3, 4999, 4999 & 0xff, 0, 0, a) == 1, "newest of a crowd");
+    CHECK(ask(3, 4999, 4999 & 0xff, 0, 0, a) == 2, "newest of a crowd");
 }
 
 /* xorshift32, fixed seed: failures must be reproducible */
@@ -333,6 +395,7 @@ int main(void)
     if (freopen("/dev/null", "w", stdout) == NULL) return 2;
     test_framing();
     test_lookup();
+    test_log();
     test_client();
     test_mutations();
     if (failures) {

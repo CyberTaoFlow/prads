@@ -461,7 +461,7 @@ def parse_user_agent(details):
 # ── SYN fingerprint parsing ─────────────────────────────────────────────────
 
 def parse_os_from_syn(info):
-    """Parse OS name and details from a SYN/SYNACK/ACK/FIN/RST/DHCP fingerprint."""
+    """Parse OS name and details from a SYN/SYNACK/ACK/FIN/RST fingerprint."""
     m = re.search(r':[\d]{2,4}:\d:.*?:.*?:.*?:(\w+):(.*?):link', info)
     if m:
         return m.group(1), m.group(2)
@@ -477,6 +477,17 @@ def parse_os_from_syn(info):
             return os_name, m.group(1) if m else 'unknown'
 
     return 'unknown', 'unknown'
+
+
+def parse_os_from_dhcp(info):
+    """Parse OS name and details from a DHCP fingerprint.
+
+    type:ttl:options:requested:vendor:os:details.  The vendor string is up to
+    the client, and may well be "Linux", so this must go by position.  prads
+    escapes any colon in it.
+    """
+    fields = info.split(':', 6)
+    return (fields[5], fields[6]) if len(fields) == 7 else ('unknown', 'unknown')
 
 
 def parse_service_info(info):
@@ -689,7 +700,8 @@ def parse_log_file(filepath, filter_ip=None):
                 host.community_ids.add(cid)
 
             if svc in ('SYN', 'SYNACK', 'ACK', 'RST', 'FIN', 'DHCP'):
-                os_name, details = parse_os_from_syn(info)
+                parse_os = parse_os_from_dhcp if svc == 'DHCP' else parse_os_from_syn
+                os_name, details = parse_os(info)
                 host.add_os_fingerprint(svc, os_name, details, ts)
 
             elif svc == 'ARP':

@@ -203,8 +203,9 @@ static void rec_os(output_plugin *p, asset *a, os_asset *o, connection *c)
     (void)p; (void)c;
     if (o->detection == CO_DHCP)
         snprintf(dhcp_seen + n, sizeof(dhcp_seen) - n, "%u %s %s %s %d;",
-                 ntohl(IP4ADDR(&a->ip_addr)) & 0xffff, bdata(o->raw_fp), o->fp.os,
-                 o->fp.desc, normalize_ttl(o->ttl) - o->ttl);
+                 ntohl(IP4ADDR(&a->ip_addr)) & 0xffff, bdata(o->raw_fp),
+                 o->fp.os ? o->fp.os : "unknown", o->fp.desc ? o->fp.desc : "unknown",
+                 normalize_ttl(o->ttl) - o->ttl);
     snprintf(seen + strlen(seen), sizeof(seen) - strlen(seen), "os;");
 }
 static void rec_connection(output_plugin *p, connection *c, int mode)
@@ -563,6 +564,8 @@ static void test_no_address(void)
     parse_nets(HOME, network);
 }
 
+static const char *vendor = "udhcp 1.15.3";
+
 /* What OpenWrt sends (it is in dhcp.fp), from and about hosts in 10.0.0.0/16. */
 static void openwrt(int type, int mac, int ttl, int src, int req)
 {
@@ -573,7 +576,7 @@ static void openwrt(int type, int mac, int ttl, int src, int req)
     memcpy(m + 236, "\x63\x82\x53\x63", 4);
     p += sprintf((char *)p, "\x35\1%c\x3d\1x", type);
     if (type != 7) {
-        p += sprintf((char *)p, "\x3c\x0cudhcp 1.15.3");
+        p += sprintf((char *)p, "\x3c%c%s", (int)strlen(vendor), vendor);
         *p++ = 50; *p++ = 4; *p++ = 10; *p++ = 0; *p++ = req >> 8; *p++ = req;
     }
     memcpy(p, type == 1 ? "\x39\2\2\x40" : "\x36\2\0\0", 4); p += 4;
@@ -632,6 +635,60 @@ static void test_dhcp(void)
     }
     nets = 0;
     parse_nets(HOME, network);
+}
+
+#define NEW(type, ttl, opts, vc) #type ":" #ttl ":" opts ":1-3-6-12-15-17-28-42:" vc " unknown unknown "
+#define NEW1(ttl, vc) NEW(1, ttl, "53-61-60-50-57-55-255", vc) "0;"
+#define NEW3(ttl, vc) NEW(3, ttl, "53-61-60-50-54-55-255", vc) "0;"
+
+static void test_dhcp_unknown(void)
+{
+    frame syn;
+    char v[16];
+    int i, n;
+
+    clear_asset_list();
+    dhcp_seen[0] = '\0';
+    vendor = "new:1,[2]\n";
+    openwrt(1, 1, 64, 0, 99);
+    CHECK(dhcp_seen[0] == '\0', "unknown dhcp, no address yet");
+    openwrt(3, 1, 64, 0, 5);
+    CHECK(strcmp(dhcp_seen, "5 " NEW1(64, "new%3A1%2C%5B2%5D%0A")
+                            "5 " NEW3(64, "new%3A1%2C%5B2%5D%0A")) == 0, "unknown dhcp");
+    dhcp_seen[0] = '\0';
+    openwrt(1, 1, 64, 0, 5);
+    openwrt(3, 1, 64, 0, 5);
+    CHECK(dhcp_seen[0] == '\0', "unknown dhcp, again");
+
+    /* Another device gets the address.  This one starts at a TTL of 16. */
+    vendor = "other";
+    openwrt(3, 2, 16, 0, 5);
+    CHECK(strcmp(dhcp_seen, "5 " NEW3(16, "other")) == 0, "unknown dhcp, next device");
+
+    /* One that never sends the same thing twice is cut off, for that host. */
+    clear_asset_list();
+    syn = eth(ip4(tcp(NONE, 30300, 80, 0x02, SYNOPTS, 20), 6, 5, 1), 0x0800);
+    seen[0] = '\0';
+    feed(&syn, syn.n);
+    CHECK(strstr(seen, "os;"), "unknown syn");      /* does not count */
+    vendor = "udhcp 1.15.3";                        /* nor does a known one */
+    dhcp_seen[0] = '\0';
+    openwrt(1, 1, 64, 5, 0);
+    CHECK(strcmp(dhcp_seen, "5 " WRT1) == 0, "known dhcp");
+    vendor = v;
+    for (i = n = 0; i < 500; i++) {
+        snprintf(v, sizeof(v), "v%d", i);
+        dhcp_seen[0] = '\0';
+        openwrt(3, 1, 64, 0, 5);
+        n += dhcp_seen[0] != '\0';
+    }
+    CHECK(n == 64, "unknown dhcp, limit");
+    openwrt(3, 1, 64, 0, 6);
+    CHECK(strncmp(dhcp_seen, "6 3:64:", 7) == 0, "unknown dhcp, limit is per host");
+    dhcp_seen[0] = '\0';
+    vendor = "udhcp 1.15.3";
+    openwrt(3, 1, 64, 0, 5);
+    CHECK(strcmp(dhcp_seen, "5 " WRT3) == 0, "unknown dhcp, limit is not for matches");
 }
 
 /* A signature that starts at a TTL of 16 is not 16 hops away. */
@@ -1057,6 +1114,7 @@ int main(void)
     test_fragments();
     test_no_address();
     test_dhcp();
+    test_dhcp_unknown();
     test_dhcp_ttl();
     test_arp();
     test_nets();

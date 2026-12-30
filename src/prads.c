@@ -362,14 +362,19 @@ int prepare_ip4 (packetinfo *pi)
     return 0;
 }
 
-static void append_opts (bstring s, const uint8_t *opt, int n)
-{
-    int i;
+/* Per host.  An address can pass from one device to the next, and each of them
+ * should show, but a device that keeps changing must not fill up the log. */
+#define MAX_UNKNOWN_DHCP 64
 
-    for (i = 0; i < n; i++)
-        bformata(s, "%s%u", i ? "-" : "", opt[i]);
-    if (n == 0)
-        bformata(s, ".");
+static int unknown_dhcp (const asset *a)
+{
+    const os_asset *os;
+    int n = 0;
+
+    for (os = a->os; os != NULL; os = os->next)
+        if (os->detection == CO_DHCP && os->fp.os == NULL)
+            n++;
+    return n;
 }
 
 /* DHCP is about a host that often does not have its address yet, and sends
@@ -384,8 +389,8 @@ static void inspect_dhcp (packetinfo *pi)
     if (!IS_COSET(&config, CO_DHCP) || ntohs(pi->s_port) != 68 || ntohs(pi->d_port) != 67)
         return;
     dhcp_fingerprint(pi, &client);
-    if (client.n == 0 || client.addr == 0 || !filter_packet(AF_INET, &client.addr))
-        return;
+    if (client.n == 0 || !filter_packet(AF_INET, &client.addr))
+        goto done;
 
     /* Assets go by source address. */
     host = *pi;
@@ -395,26 +400,31 @@ static void inspect_dhcp (packetinfo *pi)
     host.asset = NULL;
     host.cxt = NULL;            /* clients without an address share this one */
     update_asset(&host);
+    if (asset_lookup(&host) != SUCCESS)
+        goto done;
     host.cxt = pi->cxt;
 
     for (i = 0; i < client.n; i++) {
         const dhcp_fp_entry *sig = client.match[i].sig;
-        fp_entry match = { .os = sig->os, .desc = sig->desc };
-        uint8_t ttl = client.match[i].ttl;
-        /* The signature in the format of dhcp.fp, but with the TTL we saw, and
-         * without the commas: those separate the fields in the log. */
-        bstring fp = bformat("%u:%u:", sig->type, ttl);
+        uint8_t ttl = client.match[i].ttl, start, hops;
+        fp_entry match = {0};
 
-        append_opts(fp, sig->opt, sig->optcnt);
-        bformata(fp, ":");
-        append_opts(fp, sig->optreq, sig->optreqcnt);
-        bformata(fp, ":%s", sig->vc);
+        /* Many clients start at 16, which would pass for 16 hops from 32.
+         * And without an address, it did not get past any router. */
+        start = sig != NULL && ttl <= sig->ttl ? sig->ttl : normalize_ttl(ttl);
+        hops = pi->ip4->ip_src != 0 ? start - ttl : 0;
+        ip.ip_ttl = normalize_ttl(start) - hops;
 
-        /* Many clients start at 16, which would pass for 16 hops from 32. */
-        ip.ip_ttl = ttl > sig->ttl ? ttl : normalize_ttl(sig->ttl) - (sig->ttl - ttl);
-        update_asset_os(&host, CO_DHCP, fp, &match, 0);
-        bdestroy(fp);
+        if (sig != NULL) {
+            match.os = sig->os;
+            match.desc = sig->desc;
+        } else if (unknown_dhcp(host.asset) >= MAX_UNKNOWN_DHCP) {
+            continue;
+        }
+        update_asset_os(&host, CO_DHCP, client.match[i].fp, &match, 0);
     }
+done:
+    dhcp_client_free(&client);
 }
 
 void parse_ip4 (packetinfo *pi)

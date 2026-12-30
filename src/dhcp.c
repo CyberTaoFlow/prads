@@ -131,14 +131,46 @@ static uint32_t client_addr(const packetinfo *pi, const dhcp_header *h,
     return first == 0 || first == 127 || first >= 224 ? 0 : addr;
 }
 
-/* Matches for clients without an address, until we learn it.  A newer one
+static void append_opts(bstring s, const uint8_t *opt, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+        bformata(s, "%s%u", i ? "-" : "", opt[i]);
+    if (n == 0)
+        bconchar(s, '.');
+}
+
+/* The fingerprint in the format of dhcp.fp, but without anything that has a
+ * meaning in the log.  There are dashes instead of commas between options, and
+ * the vendor string can hold any bytes the client likes, so that is escaped. */
+static bstring gen_fp_dhcp(const dhcp_fp_entry *fp)
+{
+    bstring s = bformat("%u:%u:", fp->type, fp->ttl);
+    const char *c = fp->vc;
+
+    append_opts(s, fp->opt, fp->optcnt);
+    bconchar(s, ':');
+    append_opts(s, fp->optreq, fp->optreqcnt);
+    bconchar(s, ':');
+    if (c == NULL || *c == '\0')
+        bconchar(s, '.');
+    else for (; *c; c++) {
+        if (*c < 0x20 || *c >= 0x7f || strchr(",:[]\"%", *c))
+            bformata(s, "%%%02X", (uint8_t)*c);
+        else
+            bconchar(s, *c);
+    }
+    return s;
+}
+
+/* Fingerprints of clients without an address, until we learn it.  A newer one
  * replaces an older one in the same slot, so this never grows. */
 #define DHCP_PENDING 256
 static struct pending {
-    const dhcp_fp_entry *sig;       /* NULL if the slot is free */
+    dhcp_match match;               /* .fp is NULL if the slot is free */
     uint32_t xid;
     char chaddr[16];
-    uint8_t ttl;
 } pending[DHCP_PENDING];
 
 static struct pending *pending_slot(const dhcp_header *h)
@@ -151,17 +183,17 @@ static struct pending *pending_slot(const dhcp_header *h)
     return &pending[(hash ^ hash >> 16) % DHCP_PENDING];
 }
 
-static void add_match(dhcp_client *client, const dhcp_fp_entry *sig, uint8_t ttl)
+void dhcp_client_free(dhcp_client *client)
 {
-    client->match[client->n].sig = sig;
-    client->match[client->n].ttl = ttl;
-    client->n++;
+    while (client->n > 0)
+        bdestroy(client->match[--client->n].fp);
 }
 
 dhcp_fp_entry *dhcp_fingerprint(packetinfo *pi, dhcp_client *client)
 {
     dhcp_fp_entry dhcpfp = {0}; //guarantee it's empty this sig
     dhcp_fp_entry *match;
+    dhcp_match this;
     dhcp_header h;
     struct pending *slot;
 
@@ -183,25 +215,27 @@ dhcp_fp_entry *dhcp_fingerprint(packetinfo *pi, dhcp_client *client)
     plog("\n");
 
     match = find_dhcp_match(&dhcpfp, pi);
+    this.sig = match;
+    this.fp = gen_fp_dhcp(&dhcpfp);
+    this.ttl = dhcpfp.ttl;
     free(dhcpfp.vc);
 
     memcpy(&h, pi->payload, sizeof(h));
     slot = pending_slot(&h);
     client->addr = client_addr(pi, &h, &dhcpfp);
-    if (client->addr != 0) {
-        if (slot->sig != NULL && slot->xid == h.xid
-            && memcmp(slot->chaddr, h.chaddr, sizeof(h.chaddr)) == 0) {
-            add_match(client, slot->sig, slot->ttl);
-            slot->sig = NULL;
-        }
-    } else if (match != NULL) {
-        slot->sig = match;
+    if (client->addr == 0) {
+        bdestroy(slot->match.fp);
+        slot->match = this;
         slot->xid = h.xid;
-        slot->ttl = dhcpfp.ttl;
         memcpy(slot->chaddr, h.chaddr, sizeof(h.chaddr));
+        return match;
     }
-    if (match != NULL)
-        add_match(client, match, dhcpfp.ttl);
+    if (slot->match.fp != NULL && slot->xid == h.xid
+        && memcmp(slot->chaddr, h.chaddr, sizeof(h.chaddr)) == 0) {
+        client->match[client->n++] = slot->match;
+        slot->match.fp = NULL;
+    }
+    client->match[client->n++] = this;
     return match;
 }
 
