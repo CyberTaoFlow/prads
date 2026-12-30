@@ -529,6 +529,32 @@ static void test_fragments(void)
     }
 }
 
+/* Hosts without an address yet send from 0.0.0.0, which is not an asset. */
+static void test_no_address(void)
+{
+    static const uint8_t echo[] = "\x08\0\0\0\0\1\0\1abcdefgh";
+    frame f[4];
+    size_t i;
+
+    f[0] = ip4(tcp(NONE, 30200, 80, 0x02, SYNOPTS, 20), 6, 1, 2);
+    f[1] = ip4(tcp(SSHD, 22, 30201, 0x18, "", 0), 6, 1, 2);
+    f[2] = ip4(udp(data(dns, sizeof(dns) - 1), 53, 30202), 17, 1, 2);
+    f[3] = ip4(data(echo, 16), 1, 1, 2);
+    nets = 0;
+    parse_nets("0.0.0.0/0", network);
+    seen[0] = '\0';
+    for (i = 0; i < 4; i++) {
+        f[i] = eth(f[i], 0x0800);
+        memset(f[i].b + 14 + 12, 0, 4);
+        feed(&f[i], f[i].n);
+        feed(&f[i], f[i].n);
+        CHECK(!strstr(seen, "os;") && !strstr(seen, ":"), "from 0.0.0.0");
+    }
+    CHECK(!asset_known(0), "0.0.0.0");
+    nets = 0;
+    parse_nets(HOME, network);
+}
+
 static void test_arp(void)
 {
     static const struct { const char *name; int at, value; } bad[] = {
@@ -920,6 +946,7 @@ int main(void)
     test_lengths();
     test_detection();
     test_fragments();
+    test_no_address();
     test_arp();
     test_nets();
     test_filter();

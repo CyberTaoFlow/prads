@@ -210,20 +210,12 @@ short update_asset_os (
     os_asset *tmp_oa = NULL;
     os_asset *head_oa = NULL;
 
-    if (asset_lookup(pi) == SUCCESS) {
-        if (pi->asset != NULL) {
-            goto os_update;
-        } else {
-            elog("BAD ERROR in update_asset_os\n");
-            return ERROR;
-        }
-    } else {
+    if (asset_lookup(pi) != SUCCESS) {
         update_asset(pi);
-        if (update_asset_os(pi, detection, raw_fp, match, uptime) == SUCCESS) return SUCCESS;
-            else return ERROR;
+        if (asset_lookup(pi) != SUCCESS)
+            return ERROR;       /* add_asset() does not want this address */
     }
 
-os_update:
     tmp_oa = pi->asset->os;
     head_oa = pi->asset->os;
     pi->asset->last_seen = pi->pheader->ts.tv_sec;
@@ -327,25 +319,16 @@ short update_asset_service(packetinfo *pi, bstring service, bstring application)
     serv_asset *head_sa = NULL;
     uint16_t port;
 
-    if (asset_lookup(pi) == SUCCESS) {
-        if (pi->asset != NULL) {
-            if (pi->sc == SC_CLIENT) {
-                port = pi->d_port;
-            } else {
-                port = pi->s_port;
-            }
-            goto service_update;
-        } else {
-            printf("\nBAD ERROR in update_asset_service\n");
-            return ERROR;
-        }
-    } else {
-        /* If no asset */
+    if (asset_lookup(pi) != SUCCESS) {
         update_asset(pi);
-        return update_asset_service(pi, service, application);
+        if (asset_lookup(pi) != SUCCESS)
+            return ERROR;       /* add_asset() does not want this address */
     }
-
-service_update:
+    if (pi->sc == SC_CLIENT) {
+        port = pi->d_port;
+    } else {
+        port = pi->s_port;
+    }
 
     /* Find asset within linked list */
     tmp_sa = head_sa = pi->asset->services;
