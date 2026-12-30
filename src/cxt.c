@@ -271,10 +271,10 @@ void reverse_pi_cxt(packetinfo *pi)
     cxt->check = 0x00;
 
     /* Then we change pi */
-    if (pi->sc == SC_CLIENT)
-       pi->sc = SC_SERVER;
-    else
+    if (pi->sc == SC_SERVER)
        pi->sc = SC_CLIENT;
+    else /* SC_CLIENT, or not set for the first packet of a connection */
+       pi->sc = SC_SERVER;
 }
 
 /*

@@ -601,6 +601,24 @@ static void set_payload (packetinfo *pi, const uint8_t *start)
     pi->plen = pi->end_ptr - pi->payload;
 }
 
+/* nDPI classifies conversations, so it needs both directions of the ones that
+ * our hosts take part in.  The rest of prads is about hosts, and only looks at
+ * what our own send. */
+static void inspect_payload (packetinfo *pi)
+{
+#ifdef HAVE_NDPI
+    void *dst = pi->af == AF_INET ? (void *)&PI_IP4DST(pi) : (void *)&PI_IP6DST(pi);
+
+    if (config.ndpi_module == NULL || pi->cxt == NULL || pi->plen == 0
+        || (pi->cxt->ndpi_flags & (NDPI_FL_DONE | NDPI_FL_GIVEUP)))
+        return;
+    if (pi->our || filter_packet(pi->af, dst))
+        ndpi_engine_process_packet(&config, pi);
+#else
+    (void)pi;
+#endif
+}
+
 int prepare_tcp (packetinfo *pi)
 {
     const uint8_t *l4 = transport_header(pi);
@@ -619,21 +637,19 @@ int prepare_tcp (packetinfo *pi)
     pi->s_port = pi->tcph->src_port;
     pi->d_port = pi->tcph->dst_port;
     connection_tracking(pi);
+    /* This comes from the server, even if we missed the SYN before it. */
+    if (TCP_ISFLAGSET(pi->tcph, TF_SYNACK) && pi->sc != SC_SERVER)
+        reverse_pi_cxt(pi);
     //cx_track_simd_ipv4(pi);
     if(config.payload)
        dump_payload(pi->payload, (config.payload < pi->plen)?config.payload:pi->plen);
+    inspect_payload(pi);
     return 0;
 }
 
 void parse_tcp (packetinfo *pi)
 {
     update_asset(pi);
-
-#ifdef HAVE_NDPI
-    if (config.ndpi_module != NULL && pi->cxt != NULL && pi->plen > 0
-        && !(pi->cxt->ndpi_flags & (NDPI_FL_DONE | NDPI_FL_GIVEUP)))
-        ndpi_engine_process_packet(&config, pi);
-#endif
 
     if (TCP_ISFLAGSET(pi->tcph, (TF_SYN))) {
         if (!TCP_ISFLAGSET(pi->tcph, (TF_ACK))) {
@@ -646,8 +662,6 @@ void parse_tcp (packetinfo *pi)
             if (IS_COSET(&config,CO_SYNACK)) {
                 vlog(0x3, "[*] Got a SYNACK from a SERVER: src_port:%d\n", ntohs(pi->tcph->src_port));
                 fp_tcp(pi, CO_SYNACK);
-                if (pi->sc != SC_SERVER)
-                   reverse_pi_cxt(pi);
                 return;
             }
         } 
@@ -715,18 +729,13 @@ int prepare_udp (packetinfo *pi)
     //cx_track_simd_ipv4(pi);
     if(config.payload)
        dump_payload(pi->payload, (config.payload < pi->plen)?config.payload:pi->plen);
+    inspect_payload(pi);
     return 0;
 }
 
 void parse_udp (packetinfo *pi)
 {
     update_asset(pi);
-
-#ifdef HAVE_NDPI
-    if (config.ndpi_module != NULL && pi->cxt != NULL && pi->plen > 0
-        && !(pi->cxt->ndpi_flags & (NDPI_FL_DONE | NDPI_FL_GIVEUP)))
-        ndpi_engine_process_packet(&config, pi);
-#endif
 
     //if (is_set_guess_upd_direction(config)) {
     udp_guess_direction(pi); // fix DNS server transfers?

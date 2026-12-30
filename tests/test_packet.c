@@ -212,8 +212,22 @@ static void rec_arp(output_plugin *p, asset *a)
     snprintf(seen + strlen(seen), sizeof(seen) - strlen(seen), "arp:%08x-%02x%02x;",
              ntohl(IP4ADDR(&a->ip_addr)), a->mac_addr[0], a->mac_addr[5]);
 }
+static char dpi_seen[1024];     /* the last nDPI result */
+
+#ifdef HAVE_NDPI
+static void rec_dpi(output_plugin *p, dpi_asset *d, connection *c)
+{
+    (void)p;
+#define OR(s) ((s) ? (s) : "-")
+    snprintf(dpi_seen, sizeof(dpi_seen), "%u>%u %s %s %s %s %s", ntohs(c->s_port), ntohs(c->d_port),
+             d->proto, OR(d->hostname), OR(d->http_server), OR(d->ssh_client), OR(d->ssh_server));
+}
+#endif
 static output_plugin recorder = {
-    .arp = rec_arp, .service = rec_service, .os = rec_os, .connection = rec_connection
+    .arp = rec_arp, .service = rec_service, .os = rec_os, .connection = rec_connection,
+#ifdef HAVE_NDPI
+    .dpi = rec_dpi
+#endif
 };
 
 /* ---- payload pointer and length --------------------------------------- */
@@ -671,6 +685,147 @@ static void test_filter(void)
     parse_nets(HOME, network);
 }
 
+/* ---- both sides of a conversation -------------------------------------- */
+
+#define GET "GET / HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Wget/1.21\r\n\r\n"
+#define REPLY "HTTP/1.1 200 OK\r\nServer: nginx/1.24.0\r\nContent-Length: 2\r\n\r\nok"
+
+/* Hosts 1 (client) and 2 (server), on a new connection each time. */
+static int talk_port = 40000;
+
+static connection *say(int v6, frame f, int proto, int src, int dst)
+{
+    struct pcap_pkthdr h;
+    packetinfo pi;
+    int rc;
+
+    f = v6 ? eth(ip6(f, proto, src, dst), 0x86dd) : eth(ip4(f, proto, src, dst), 0x0800);
+    feed(&f, f.n);
+    /* The connection, looked up like the packet just did */
+    memset(&pi, 0, sizeof(pi));
+    pi.packet = capture(&f, f.n, &h);
+    pi.pheader = &h;
+    set_pkt_end_ptr(&pi);
+    prepare_eth(&pi);
+    rc = v6 ? prepare_ip6(&pi) : prepare_ip4(&pi);
+    CHECK(rc == 0, "say");
+    pi.proto = proto;
+    pi.s_port = *(const uint16_t *)(f.b + 14 + (v6 ? 40 : 20));
+    pi.d_port = *(const uint16_t *)(f.b + 14 + (v6 ? 40 : 20) + 2);
+    pi.tcph = NULL;
+    cx_track(&pi);
+    return pi.cxt;
+}
+
+/* An HTTP request and its answer.  Returns the connection. */
+static connection *web(int v6, int with_syn)
+{
+    int port = ++talk_port;
+    connection *c;
+
+    seen[0] = dpi_seen[0] = '\0';
+    if (with_syn)
+        say(v6, tcp(NONE, port, 80, 0x02, SYNOPTS, 20), 6, 1, 2);
+    c = say(v6, tcp(NONE, 80, port, 0x12, SYNOPTS, 20), 6, 2, 1);
+    CHECK(ntohs(c->s_port) == port && ntohs(c->d_port) == 80, "the client comes first");
+    say(v6, tcp(NONE, port, 80, 0x10, "", 0), 6, 1, 2);
+    say(v6, tcp(data(GET, sizeof(GET) - 1), port, 80, 0x18, "", 0), 6, 1, 2);
+    return say(v6, tcp(data(REPLY, sizeof(REPLY) - 1), 80, port, 0x18, "", 0), 6, 2, 1);
+}
+
+#ifdef HAVE_NDPI
+#define KEXINIT "\0\0\0\x5c\6\x14" "0123456789abcdef" \
+    "\0\0\0\4aaaa" "\0\0\0\4bbbb" "\0\0\0\4cccc" "\0\0\0\4cccc" "\0\0\0\4dddd" \
+    "\0\0\0\4dddd" "\0\0\0\4none" "\0\0\0\4none" "\0\0\0\0" "\0\0\0\0" "\0" "\0\0\0\0" "\0\0\0\0\0\0"
+
+/* An SSH handshake.  Either side may send its version first, and the server may
+ * do so in the first packet we see. */
+enum { CLIENT_FIRST, SERVER_FIRST, SERVER_IN_SYNACK, SSH_ORDERS };
+
+static void ssh(int v6, int order)
+{
+    static const char ver[2][24] = { "SSH-2.0-client_1\r\n", "SSH-2.0-server_2\r\n" };
+    int port = ++talk_port, i = 0, srv;
+
+    dpi_seen[0] = '\0';
+    if (order == SERVER_IN_SYNACK) {
+        say(v6, tcp(data(ver[1], 18), 22, port, 0x12, SYNOPTS, 20), 6, 2, 1);
+        i = 1;
+    } else {
+        say(v6, tcp(NONE, port, 22, 0x02, SYNOPTS, 20), 6, 1, 2);
+        say(v6, tcp(NONE, 22, port, 0x12, SYNOPTS, 20), 6, 2, 1);
+        say(v6, tcp(NONE, port, 22, 0x10, "", 0), 6, 1, 2);
+    }
+    for (; i < 4; i++) {
+        frame f;
+        srv = (i ^ (order != CLIENT_FIRST)) & 1;
+        f = i < 2 ? data(ver[srv], 18) : data(KEXINIT, sizeof(KEXINIT) - 1);
+        say(v6, srv ? tcp(f, 22, port, 0x18, "", 0) : tcp(f, port, 22, 0x18, "", 0), 6, 1 + srv, 2 - srv);
+    }
+}
+#endif
+
+static void test_sides(void)
+{
+    static const struct { const char *name, *nets; int cli, srv; } home[] = {
+        { "both at home",   "10.0.0.0/8,fd00::/8",      1, 1 },
+        { "client at home", "10.0.0.1/32,fd00::1/128",  1, 0 },
+        { "server at home", "10.0.0.2/32,fd00::2/128",  0, 1 },
+        { "none at home",   "10.0.0.3/32,fd00::3/128",  0, 0 },
+    };
+    size_t i;
+    int v6, syn;
+    connection *c;
+
+    for (i = 0; i < sizeof(home) / sizeof(home[0]); i++)
+        for (v6 = 0; v6 < 2; v6++)
+            for (syn = 0; syn < 2; syn++) {
+                nets = 0;
+                parse_nets(home[i].nets, network);
+                clear_asset_list();
+                c = web(v6, syn);
+                /* What is said about a host needs that host to be ours... */
+                CHECK(!strstr(seen, "Wget") == !home[i].cli, home[i].name);
+                CHECK(!strstr(seen, "nginx") == !home[i].srv, home[i].name);
+#ifdef HAVE_NDPI
+                /* ...and about a conversation, either one. */
+                if (home[i].cli || home[i].srv) {
+                    char want[128];
+                    snprintf(want, sizeof(want), "%d>80 HTTP www.example.com nginx/1.24.0 - -", talk_port);
+                    CHECK(strcmp(dpi_seen, want) == 0, home[i].name);
+                } else {
+                    CHECK(dpi_seen[0] == '\0' && c->ndpi_flow == NULL, home[i].name);
+                }
+#else
+                (void)c;
+#endif
+            }
+
+#ifdef HAVE_NDPI
+    /* The same for UDP, and for a server that speaks first */
+    for (i = 0; i < sizeof(home) / sizeof(home[0]); i++)
+        for (v6 = 0; v6 < 2; v6++) {
+#define NAME "\3www\7example\3com\0\0\1\0\1"
+            static const char q[] = "\x12\x34\1\0\0\1\0\0\0\0\0\0" NAME,
+                a[] = "\x12\x34\x81\x80\0\1\0\1\0\0\0\0" NAME "\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4\xc0\0\2\1";
+            int port = ++talk_port, order, some = home[i].cli || home[i].srv;
+            nets = 0;
+            parse_nets(home[i].nets, network);
+            dpi_seen[0] = '\0';
+            say(v6, udp(data(q, sizeof(q) - 1), port, 53), 17, 1, 2);
+            c = say(v6, udp(data(a, sizeof(a) - 1), 53, port), 17, 2, 1);
+            CHECK(!strstr(dpi_seen, "DNS www.example.com") == !some, home[i].name);
+            CHECK((c->ndpi_flow != NULL) == some, home[i].name);
+            for (order = 0; order < SSH_ORDERS; order++) {
+                ssh(v6, order);
+                CHECK(!strstr(dpi_seen, " SSH - - SSH-2.0-client_1 SSH-2.0-server_2") == !some, home[i].name);
+            }
+        }
+#endif
+    nets = 0;
+    parse_nets(HOME, network);
+}
+
 static size_t samples(frame *out)
 {
     static uint8_t dhcp[260] = { 1, 1, 6 };
@@ -768,6 +923,7 @@ int main(void)
     test_arp();
     test_nets();
     test_filter();
+    test_sides();
     test_overreads();
     if (failures) {
         fprintf(stderr, "%d packet check(s) failed\n", failures);

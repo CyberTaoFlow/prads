@@ -123,6 +123,10 @@ always in connection order. Unobserved fields are omitted rather than emitted
 empty. Bytes outside printable ASCII are escaped as `\uXXXX`, so the output is
 always valid JSON even when nDPI lifts raw non-UTF-8 bytes off the wire.
 
+With `home_nets` set, the asset log only covers hosts in those networks. The
+nDPI stream covers every conversation that at least one of them takes part in,
+so it also has the addresses of the outside hosts they talk to.
+
 The CMake build fetches nDPI from upstream git and links it **statically by
 default**, so the resulting binary is self-contained:
 
