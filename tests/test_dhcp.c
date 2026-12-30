@@ -120,6 +120,14 @@ static void test_framing(void)
         free(fp.vc);
     }
 
+    /* A requested address has 4 bytes.  Any other length must not be stored. */
+    for (n = 0; n <= 255; n++) {
+        o[0] = 50; o[1] = n; memset(o + 2, 9, n); o[2 + n] = 255;
+        CHECK(parse(o, n + 3, &fp) == 0 && fp.optcnt == 2, "requested address");
+        CHECK(fp.reqaddr == (n == 4 ? 0x09090909 : 0), "requested address");
+        CHECK(fp.line == 0 && fp.next == NULL, "requested address");
+    }
+
     /* Too short, or without the cookie: not DHCP. */
     for (n = 0; n < FIXED; n++) {
         memset(&fp, 0, sizeof(fp));
@@ -133,7 +141,9 @@ static void test_framing(void)
     }
 }
 
-/* Drive dhcp_fingerprint() the way parse_udp() does. */
+static dhcp_client client;
+
+/* Drive dhcp_fingerprint() the way prads does. */
 static dhcp_fp_entry *fingerprint(const uint8_t *opts, size_t n, uint32_t plen)
 {
     static ip4_header ip4;
@@ -145,7 +155,7 @@ static dhcp_fp_entry *fingerprint(const uint8_t *opts, size_t n, uint32_t plen)
     pi.payload = message(opts, n);
     pi.end_ptr = area + AREA;
     pi.plen = plen;
-    return dhcp_fingerprint(&pi);
+    return dhcp_fingerprint(&pi, &client);
 }
 
 static void test_lookup(void)
@@ -189,14 +199,104 @@ static void test_lookup(void)
     pi.af = AF_INET6;
     pi.payload = message(d, sizeof(d));
     pi.end_ptr = area + AREA;
-    CHECK(dhcp_fingerprint(&pi) == NULL, "ipv6");
+    CHECK(dhcp_fingerprint(&pi, &client) == NULL, "ipv6");
 
     /* Payload pointer already beyond the captured bytes. */
     pi.af = AF_INET;
     pi.ip4 = (ip4_header *)area;
     pi.payload = area + AREA;
     pi.end_ptr = area + AREA - 4;
-    CHECK(dhcp_fingerprint(&pi) == NULL, "runt");
+    CHECK(dhcp_fingerprint(&pi, &client) == NULL, "runt");
+}
+
+#define IP(a, b, c, d) htonl((uint32_t)(a) << 24 | (b) << 16 | (c) << 8 | (d))
+
+/* A message from a client: who it is, and the three places an address can be. */
+static int ask(int type, uint32_t xid, int mac, uint32_t src, uint32_t ci, uint32_t req)
+{
+    static ip4_header ip4;
+    uint8_t o[] = { 53,1,type, 12,1,'h', 50,4,0,0,0,0, 255 }, *p;
+    packetinfo pi;
+
+    memcpy(o + 8, &req, 4);
+    p = message(o, sizeof(o));
+    memcpy(p + 4, &xid, 4);
+    memcpy(p + 12, &ci, 4);
+    p[28 + 5] = mac;
+    memset(&pi, 0, sizeof(pi));
+    ip4.ip_src = src;
+    ip4.ip_ttl = 60 + type;
+    pi.af = AF_INET;
+    pi.ip4 = &ip4;
+    pi.payload = p;
+    pi.end_ptr = area + AREA;
+    dhcp_fingerprint(&pi, &client);
+    return client.n;
+}
+
+static void test_client(void)
+{
+    const uint32_t none[] = { IP(0,0,0,0), IP(0,0,0,1), IP(127,0,0,1), IP(224,0,0,1),
+                              IP(255,255,255,255) };
+    const uint32_t a = IP(10,0,0,1), b = IP(10,0,0,2), c = IP(10,0,0,3);
+    dhcp_fp_entry disc, req;
+    size_t i;
+
+    memset(&disc, 0, sizeof(disc));
+    disc.type = 1; disc.optcnt = 4; disc.vc = "."; disc.os = "TestOS"; disc.desc = "discover";
+    memcpy(disc.opt, "\x35\x0c\x32\xff", 4);
+    req = disc;
+    req.type = 3; req.desc = "request";
+    config.sig_dhcp[DHCP_SIGHASH(1, 4) % config.sig_hashsize] = &disc;
+    config.sig_dhcp[DHCP_SIGHASH(3, 4) % config.sig_hashsize] = &req;
+
+    /* Which address: the one it has, else the one it says it has, else the one
+     * it accepts.  Only a REQUEST accepts any. */
+    for (i = 1; i <= 8; i++) {
+        ask(i, 1, 1, a, b, c); CHECK(client.addr == a, "source address");
+        ask(i, 1, 1, 0, b, c); CHECK(client.addr == b, "ciaddr");
+        ask(i, 1, 1, 0, 0, c); CHECK(client.addr == (i == 3 ? c : 0), "requested address");
+    }
+    for (i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+        ask(3, 1, 1, 0, 0, none[i]);
+        CHECK(client.addr == 0, "not a host address");
+    }
+
+    /* The match for a DISCOVER comes back once, with the REQUEST. */
+    CHECK(ask(1, 7, 1, 0, 0, b) == 1 && client.addr == 0, "discover");
+    CHECK(ask(3, 7, 1, 0, 0, a) == 2 && client.addr == a, "discover, request");
+    CHECK(client.match[0].sig == &disc && client.match[0].ttl == 61, "discover, request");
+    CHECK(client.match[1].sig == &req && client.match[1].ttl == 63, "discover, request");
+    CHECK(ask(3, 7, 1, 0, 0, a) == 1 && client.match[0].sig == &req, "request again");
+
+    /* It belongs to one exchange of one client. */
+    ask(1, 7, 1, 0, 0, 0);
+    CHECK(ask(3, 8, 1, 0, 0, a) == 1, "other exchange");
+    CHECK(ask(3, 7, 2, 0, 0, a) == 1, "other client");
+    CHECK(ask(3, 7, 1, 0, 0, a) == 2, "others in between");
+
+    /* The REQUEST does not need a match of its own. */
+    config.sig_dhcp[DHCP_SIGHASH(3, 4) % config.sig_hashsize] = NULL;
+    ask(1, 9, 1, 0, 0, 0);
+    CHECK(ask(3, 9, 1, 0, 0, a) == 1 && client.match[0].sig == &disc, "discover only");
+    CHECK(ask(3, 9, 1, 0, 0, a) == 0 && client.addr == a, "no match");
+
+    /* Not even if they end up in the same slot, which some of these do. */
+    for (i = 0; i < 256 * 8; i++) {
+        if ((i & 0xff) == 1) continue;
+        ask(1, 100 + (i >> 8), 1, 0, 0, 0);
+        ask(3, 100 + (i >> 8), i & 0xff, 0, 0, a);
+        CHECK(client.n == 0, "same slot");
+    }
+
+    /* Many at once: a slot is lost to a newer client, but never mixed up. */
+    for (i = 0; i < 5000; i++)
+        ask(1, i, i & 0xff, 0, 0, 0);
+    for (i = 0; i < 5000; i++) {
+        ask(3, i, (i & 0xff) ^ 1, 0, 0, a);
+        CHECK(client.n == 0, "crowd");
+    }
+    CHECK(ask(3, 4999, 4999 & 0xff, 0, 0, a) == 1, "newest of a crowd");
 }
 
 /* xorshift32, fixed seed: failures must be reproducible */
@@ -229,13 +329,16 @@ int main(void)
 {
     alarm(60);                  /* a parser that hangs must fail the test */
     setup();
+    /* Every packet and match is printed */
+    if (freopen("/dev/null", "w", stdout) == NULL) return 2;
     test_framing();
     test_lookup();
+    test_client();
     test_mutations();
     if (failures) {
         fprintf(stderr, "%d DHCP check(s) failed\n", failures);
         return 1;
     }
-    printf("dhcp: all checks passed\n");
+    fprintf(stderr, "dhcp: all checks passed\n");
     return 0;
 }

@@ -354,6 +354,7 @@ The engine combines multiple evidence sources with weighted voting.
 | Source | Weight | Example |
 |--------|--------|---------|
 | TCP SYN fingerprint | +6 | `Windows:XP/2000 (RFC1323+...)` |
+| DHCP fingerprint | +4 | `Windows:XP SP3` |
 | TCP SYNACK fingerprint | +4 | `unknown:unknown` |
 | TCP ACK/FIN/RST fingerprint | +1 | `Windows:XP` |
 | CPE OS tag in server banner | +8 | `(os:Windows cpe:a:microsoft:...)` |

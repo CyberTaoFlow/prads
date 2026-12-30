@@ -362,6 +362,61 @@ int prepare_ip4 (packetinfo *pi)
     return 0;
 }
 
+static void append_opts (bstring s, const uint8_t *opt, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+        bformata(s, "%s%u", i ? "-" : "", opt[i]);
+    if (n == 0)
+        bformata(s, ".");
+}
+
+/* DHCP is about a host that often does not have its address yet, and sends
+ * from 0.0.0.0.  So this does its own check for whether that host is ours. */
+static void inspect_dhcp (packetinfo *pi)
+{
+    packetinfo host;
+    ip4_header ip;
+    dhcp_client client;
+    int i;
+
+    if (!IS_COSET(&config, CO_DHCP) || ntohs(pi->s_port) != 68 || ntohs(pi->d_port) != 67)
+        return;
+    dhcp_fingerprint(pi, &client);
+    if (client.n == 0 || client.addr == 0 || !filter_packet(AF_INET, &client.addr))
+        return;
+
+    /* Assets go by source address. */
+    host = *pi;
+    memcpy(&ip, pi->ip4, sizeof(ip));
+    ip.ip_src = client.addr;
+    host.ip4 = &ip;
+    host.asset = NULL;
+    host.cxt = NULL;            /* clients without an address share this one */
+    update_asset(&host);
+    host.cxt = pi->cxt;
+
+    for (i = 0; i < client.n; i++) {
+        const dhcp_fp_entry *sig = client.match[i].sig;
+        fp_entry match = { .os = sig->os, .desc = sig->desc };
+        uint8_t ttl = client.match[i].ttl;
+        /* The signature in the format of dhcp.fp, but with the TTL we saw, and
+         * without the commas: those separate the fields in the log. */
+        bstring fp = bformat("%u:%u:", sig->type, ttl);
+
+        append_opts(fp, sig->opt, sig->optcnt);
+        bformata(fp, ":");
+        append_opts(fp, sig->optreq, sig->optreqcnt);
+        bformata(fp, ":%s", sig->vc);
+
+        /* Many clients start at 16, which would pass for 16 hops from 32. */
+        ip.ip_ttl = ttl > sig->ttl ? ttl : normalize_ttl(sig->ttl) - (sig->ttl - ttl);
+        update_asset_os(&host, CO_DHCP, fp, &match, 0);
+        bdestroy(fp);
+    }
+}
+
 void parse_ip4 (packetinfo *pi)
 {
     int proto = pi->ip4->ip_p;
@@ -378,7 +433,10 @@ void parse_ip4 (packetinfo *pi)
             parse_tcp(pi);
             break;
         case IP_PROTO_UDP:
-            if (prepare_udp(pi) != 0 || !pi->our)
+            if (prepare_udp(pi) != 0)
+                break;
+            inspect_dhcp(pi);
+            if (!pi->our)
                 break;
             parse_udp(pi);
             break;
@@ -747,9 +805,6 @@ void parse_udp (packetinfo *pi)
             u_ntop_src(pi, ip_addr_s);
             dump_dns(pi->payload, pi->plen, stdout, "\n", ip_addr_s, pi->pheader->ts.tv_sec);
         }
-    }
-    if (IS_COSET(&config, CO_DHCP) && ntohs(pi->s_port) == 68 && ntohs(pi->d_port) == 67) {
-        dhcp_fingerprint(pi); /* basic DHCP parsing*/
     }
     // if (IS_COSET(&config,CO_DNS) && (pi->sc == SC_SERVER && ntohs(pi->s_port) == 53)) passive_dns (pi);
 

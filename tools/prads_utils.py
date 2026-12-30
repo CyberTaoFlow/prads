@@ -461,7 +461,7 @@ def parse_user_agent(details):
 # ── SYN fingerprint parsing ─────────────────────────────────────────────────
 
 def parse_os_from_syn(info):
-    """Parse OS name and details from a SYN/SYNACK/ACK/FIN/RST fingerprint."""
+    """Parse OS name and details from a SYN/SYNACK/ACK/FIN/RST/DHCP fingerprint."""
     m = re.search(r':[\d]{2,4}:\d:.*?:.*?:.*?:(\w+):(.*?):link', info)
     if m:
         return m.group(1), m.group(2)
@@ -688,7 +688,7 @@ def parse_log_file(filepath, filter_ip=None):
             if cid:
                 host.community_ids.add(cid)
 
-            if svc in ('SYN', 'SYNACK', 'ACK', 'RST', 'FIN'):
+            if svc in ('SYN', 'SYNACK', 'ACK', 'RST', 'FIN', 'DHCP'):
                 os_name, details = parse_os_from_syn(info)
                 host.add_os_fingerprint(svc, os_name, details, ts)
 
@@ -799,7 +799,7 @@ def guess_os(host, lookback_hours=12):
     os_votes = defaultdict(lambda: {'count': 0, 'timestamps': []})
     sources  = defaultdict(list)
 
-    FP_WEIGHTS = {'SYN': 6, 'SYNACK': 4, 'ACK': 1, 'FIN': 1, 'RST': 1}
+    FP_WEIGHTS = {'SYN': 6, 'SYNACK': 4, 'DHCP': 4, 'ACK': 1, 'FIN': 1, 'RST': 1}
 
     for svc_type, os_name, details, ts in host.os_fingerprints:
         if ts < cutoff_ts or os_name == 'unknown':
@@ -807,7 +807,8 @@ def guess_os(host, lookback_hours=12):
         w = FP_WEIGHTS.get(svc_type, 1)
         os_votes[os_name]['count'] += w
         os_votes[os_name]['timestamps'].append(ts)
-        sources[os_name].append(f'TCP {svc_type} fingerprint (+{w})')
+        kind = svc_type if svc_type == 'DHCP' else f'TCP {svc_type}'
+        sources[os_name].append(f'{kind} fingerprint (+{w})')
 
     for os_fam, os_det, w, ts in host.os_hints_svc:
         if ts < cutoff_ts:
@@ -849,7 +850,7 @@ def guess_os(host, lookback_hours=12):
         if svc_type == 'SYN':
             best_details = details
             break
-        elif svc_type == 'SYNACK' and best_details == 'unknown':
+        elif svc_type in ('SYNACK', 'DHCP') and best_details == 'unknown':
             best_details = details
 
     if best_details == 'unknown':

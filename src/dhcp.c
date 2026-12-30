@@ -79,6 +79,10 @@ int dhcp_parse(const uint8_t *payload, size_t len, dhcp_fp_entry *fp)
         fp->opt[fp->optcnt++] = opt;
 
         switch (opt) {
+            case DHCP_OPTION_REQADDR: /* 50 */
+                if (optsize == sizeof(fp->reqaddr))
+                    memcpy(&fp->reqaddr, p, optsize);
+                break;
             case DHCP_OPTION_TYPE: /* 53 */
                 if (optsize == 1)
                     fp->type = *p;
@@ -108,10 +112,60 @@ int dhcp_parse(const uint8_t *payload, size_t len, dhcp_fp_entry *fp)
     return 0;
 }
 
-dhcp_fp_entry *dhcp_fingerprint(packetinfo *pi)
+/* The address of the client, or 0 if it does not have one yet. */
+static uint32_t client_addr(const packetinfo *pi, const dhcp_header *h,
+                            const dhcp_fp_entry *fp)
+{
+    uint32_t addr = pi->ip4->ip_src;
+    uint8_t first;
+
+    if (addr == 0)
+        addr = h->ciaddr;
+    /* In a REQUEST this is what a server has offered, or what the client had
+     * before.  In a DISCOVER it is a wish, and in a DECLINE it is refused. */
+    if (addr == 0 && fp->type == DHCP_TYPE_REQUEST)
+        addr = fp->reqaddr;
+
+    /* Nothing that a host could not have */
+    memcpy(&first, &addr, 1);
+    return first == 0 || first == 127 || first >= 224 ? 0 : addr;
+}
+
+/* Matches for clients without an address, until we learn it.  A newer one
+ * replaces an older one in the same slot, so this never grows. */
+#define DHCP_PENDING 256
+static struct pending {
+    const dhcp_fp_entry *sig;       /* NULL if the slot is free */
+    uint32_t xid;
+    char chaddr[16];
+    uint8_t ttl;
+} pending[DHCP_PENDING];
+
+static struct pending *pending_slot(const dhcp_header *h)
+{
+    uint32_t hash = h->xid;
+    size_t i;
+
+    for (i = 0; i < sizeof(h->chaddr); i++)
+        hash = hash * 31 + (uint8_t)h->chaddr[i];
+    return &pending[(hash ^ hash >> 16) % DHCP_PENDING];
+}
+
+static void add_match(dhcp_client *client, const dhcp_fp_entry *sig, uint8_t ttl)
+{
+    client->match[client->n].sig = sig;
+    client->match[client->n].ttl = ttl;
+    client->n++;
+}
+
+dhcp_fp_entry *dhcp_fingerprint(packetinfo *pi, dhcp_client *client)
 {
     dhcp_fp_entry dhcpfp = {0}; //guarantee it's empty this sig
     dhcp_fp_entry *match;
+    dhcp_header h;
+    struct pending *slot;
+
+    memset(client, 0, sizeof(*client));
 
     /* Ports 68 -> 67 over IPv6 is not DHCP, and there is no ip4 header */
     if (pi->af != AF_INET || pi->ip4 == NULL)
@@ -123,7 +177,6 @@ dhcp_fp_entry *dhcp_fingerprint(packetinfo *pi)
         return NULL;
 
     plog("Got DHCP packet:\n");
-    config.pr_s.dhcp_os_assets++;
     dhcpfp.ttl = pi->ip4->ip_ttl;
 
     print_dhcp_sig(&dhcpfp);
@@ -132,8 +185,23 @@ dhcp_fp_entry *dhcp_fingerprint(packetinfo *pi)
     match = find_dhcp_match(&dhcpfp, pi);
     free(dhcpfp.vc);
 
-#define OS_DHCP = 0x01
-    //update_asset_os(pi, OS_DHCP, NULL, &dhcpfp, tstamp);
+    memcpy(&h, pi->payload, sizeof(h));
+    slot = pending_slot(&h);
+    client->addr = client_addr(pi, &h, &dhcpfp);
+    if (client->addr != 0) {
+        if (slot->sig != NULL && slot->xid == h.xid
+            && memcmp(slot->chaddr, h.chaddr, sizeof(h.chaddr)) == 0) {
+            add_match(client, slot->sig, slot->ttl);
+            slot->sig = NULL;
+        }
+    } else if (match != NULL) {
+        slot->sig = match;
+        slot->xid = h.xid;
+        slot->ttl = dhcpfp.ttl;
+        memcpy(slot->chaddr, h.chaddr, sizeof(h.chaddr));
+    }
+    if (match != NULL)
+        add_match(client, match, dhcpfp.ttl);
     return match;
 }
 

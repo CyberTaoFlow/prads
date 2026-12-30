@@ -228,6 +228,17 @@ distance     = Distance based on guessed initial TTL (service = SYN/SYNACK)
 discovered   = The timestamp when the data was collected
 ```
 
+With `-P`, the DHCP messages of clients are matched against `dhcp.fp`:
+
+```text
+10.9.0.41,0,0,17,DHCP,[1:128:53-61-12-60-55-255:1-15-3-6-44-46-47-31-33-121-249-43:MSFT 5.0:Windows:7],0,1700000062,1:t9O1j0qj71O4wJM7gnaHtgmfev8=
+```
+
+The service-info has the fields of `dhcp.fp`, with `-` between the options
+instead of commas. The asset is the address that the client gets, even though
+it sends from 0.0.0.0 until it has it. That also makes the community ID of
+these messages the same for all clients.
+
 Let it sniff your network for a while and you will be able to do anomaly
 detection.
 

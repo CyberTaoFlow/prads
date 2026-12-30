@@ -368,7 +368,7 @@ file_os (output_plugin *log, asset *main, os_asset *os, connection *cxt)
             break;
         case CO_DHCP:
             fprintf((FILE*)log->data, "17,DHCP");
-
+            break;
         default:
         fprintf(stderr,
             "[!] error in detection type %d (isn't implemented!)\n", os->detection);

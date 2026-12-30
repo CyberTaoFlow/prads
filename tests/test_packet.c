@@ -13,6 +13,7 @@
 #include "sys_func.h"
 #include "assets.h"
 #include "cxt.h"
+#include "dhcp.h"
 #include "hs_engine.h"
 #include "servicefp/servicefp.h"
 #include "output-plugins/log.h"
@@ -194,9 +195,16 @@ static void rec_service(output_plugin *p, asset *a, serv_asset *s, connection *c
     snprintf(seen + strlen(seen), sizeof(seen) - strlen(seen), "%s:%s;",
              bdata(s->service), bdata(s->application));
 }
+static char dhcp_seen[1024];
+
 static void rec_os(output_plugin *p, asset *a, os_asset *o, connection *c)
 {
-    (void)p; (void)a; (void)o; (void)c;
+    size_t n = strlen(dhcp_seen);
+    (void)p; (void)c;
+    if (o->detection == CO_DHCP)
+        snprintf(dhcp_seen + n, sizeof(dhcp_seen) - n, "%u %s %s %s %d;",
+                 ntohl(IP4ADDR(&a->ip_addr)) & 0xffff, bdata(o->raw_fp), o->fp.os,
+                 o->fp.desc, normalize_ttl(o->ttl) - o->ttl);
     snprintf(seen + strlen(seen), sizeof(seen) - strlen(seen), "os;");
 }
 static void rec_connection(output_plugin *p, connection *c, int mode)
@@ -553,6 +561,106 @@ static void test_no_address(void)
     CHECK(!asset_known(0), "0.0.0.0");
     nets = 0;
     parse_nets(HOME, network);
+}
+
+/* What OpenWrt sends (it is in dhcp.fp), from and about hosts in 10.0.0.0/16. */
+static void openwrt(int type, int mac, int ttl, int src, int req)
+{
+    uint8_t m[300] = { 1, 1, 6, 0, 0, 0, 0, mac }, *p = m + 240;
+    frame f;
+
+    m[28 + 5] = mac;
+    memcpy(m + 236, "\x63\x82\x53\x63", 4);
+    p += sprintf((char *)p, "\x35\1%c\x3d\1x", type);
+    if (type != 7) {
+        p += sprintf((char *)p, "\x3c\x0cudhcp 1.15.3");
+        *p++ = 50; *p++ = 4; *p++ = 10; *p++ = 0; *p++ = req >> 8; *p++ = req;
+    }
+    memcpy(p, type == 1 ? "\x39\2\2\x40" : "\x36\2\0\0", 4); p += 4;
+    if (type != 7) {
+        memcpy(p, "\x37\x08\1\3\6\x0c\x0f\x11\x1c\x2a", 10); p += 10;
+    }
+    *p++ = 255;
+    f = eth(ip4(udp(data(m, p - m), 68, 67), 17, 0, 0), 0x0800);
+    f.b[14 + 8] = ttl;
+    memset(f.b + 14 + 12, 0, 4);
+    memset(f.b + 14 + 16, 255, 4);
+    if (src) {
+        f.b[14 + 12] = 10; f.b[14 + 14] = src >> 8; f.b[14 + 15] = src;
+    }
+    feed(&f, f.n);
+}
+#define WRT(type, ttl, opts, vc) #type ":" #ttl ":" opts ":" vc " Linux OpenWrt Backfire (10.03) "
+#define WRT1 WRT(1, 64, "53-61-60-50-57-55-255", "1-3-6-12-15-17-28-42:udhcp 1.15.3") "0;"
+#define WRT3 WRT(3, 64, "53-61-60-50-54-55-255", "1-3-6-12-15-17-28-42:udhcp 1.15.3") "0;"
+
+static void test_dhcp(void)
+{
+    static const struct { const char *name, *nets; int found; } home[] = {
+        { "dhcp",               "0.0.0.0/0",     1 },
+        { "dhcp, home net",     "10.0.0.0/16",   1 },
+        { "dhcp, other nets",   "10.1.0.0/16",   0 },
+        { "dhcp, only 0.0.0.0", "0.0.0.0/32",    0 },
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(home) / sizeof(home[0]); i++) {
+        nets = 0;
+        parse_nets(home[i].nets, network);
+        clear_asset_list();
+        dhcp_seen[0] = '\0';
+        /* Two clients at a time.  They wish for 99, and get 5 and 6. */
+        openwrt(1, 1, 64, 0, 99);
+        openwrt(1, 2, 64, 0, 99);
+        CHECK(dhcp_seen[0] == '\0', "dhcp, no address yet");
+        openwrt(3, 1, 64, 0, 5);
+        CHECK(strcmp(dhcp_seen, home[i].found ? "5 " WRT1 "5 " WRT3 : "") == 0, home[i].name);
+        CHECK(asset_known(0x0a000005) == home[i].found, home[i].name);
+        CHECK(!asset_known(0) && !asset_known(0x0a000063), home[i].name);
+        dhcp_seen[0] = '\0';
+        openwrt(3, 2, 64, 0, 6);
+        CHECK(strcmp(dhcp_seen, home[i].found ? "6 " WRT1 "6 " WRT3 : "") == 0, home[i].name);
+        /* The next lease of a known client is not news. */
+        dhcp_seen[0] = '\0';
+        openwrt(1, 1, 64, 0, 5);
+        openwrt(3, 1, 64, 0, 5);
+        CHECK(dhcp_seen[0] == '\0', "dhcp, again");
+        /* Once it has the address it sends from there, and may be routed. */
+        openwrt(7, 1, 61, 5, 0);
+        CHECK(strcmp(dhcp_seen, home[i].found ? "5 " WRT(7, 61, "53-61-54-255", ".:.") "3;" : "") == 0,
+              home[i].name);
+    }
+    nets = 0;
+    parse_nets(HOME, network);
+}
+
+/* A signature that starts at a TTL of 16 is not 16 hops away. */
+static void test_dhcp_ttl(void)
+{
+    static const struct { uint8_t sig, ttl; int distance; } t[] = {
+        { 16, 16, 0 }, { 16, 14, 2 }, { 16, 64, 0 }, { 64, 64, 0 }, { 64, 60, 4 },
+        { 128, 128, 0 }, { 128, 125, 3 }, { 255, 250, 5 }, { 64, 128, 0 },
+    };
+    dhcp_fp_entry *s = config.sig_dhcp[DHCP_SIGHASH(7, 4) % config.sig_hashsize];
+    uint8_t was;
+    char want[16];
+    size_t i;
+
+    while (s && (s->optcnt != 4 || memcmp(s->opt, "\x35\x3d\x36\xff", 4))) s = s->next;
+    if (s == NULL) {
+        CHECK(0, "signature for the dhcp test");
+        return;
+    }
+    was = s->ttl;
+    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        s->ttl = t[i].sig;
+        clear_asset_list();
+        dhcp_seen[0] = '\0';
+        openwrt(7, 1, t[i].ttl, 5, 0);
+        snprintf(want, sizeof(want), " %d;", t[i].distance);
+        CHECK(strstr(dhcp_seen, want), "dhcp distance");
+    }
+    s->ttl = was;
 }
 
 static void test_arp(void)
@@ -919,7 +1027,8 @@ static void init_prads(void)
     parse_nets(HOME, network);
     if (load_servicefp_file(tcps, &config.sig_serv_tcp, 0) ||
         load_servicefp_file(tcpc, &config.sig_client_tcp, 0) ||
-        load_servicefp_file(udps, &config.sig_serv_udp, 0)) {
+        load_servicefp_file(udps, &config.sig_serv_udp, 0) ||
+        load_dhcp_sigs(PRADS_ETC "dhcp.fp", &config.sig_dhcp, config.sig_hashsize)) {
         fprintf(stderr, "cannot load signatures from " PRADS_ETC "\n");
         exit(2);
     }
@@ -947,6 +1056,8 @@ int main(void)
     test_detection();
     test_fragments();
     test_no_address();
+    test_dhcp();
+    test_dhcp_ttl();
     test_arp();
     test_nets();
     test_filter();

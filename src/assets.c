@@ -272,7 +272,8 @@ short update_asset_os (
         if (raw_fp) {
             // FIXME: don't copy fp, bincode it
             new_oa->raw_fp = bstrcpy(raw_fp);
-        } else if(match) {
+        }
+        if (match) {
             // copy the match
             new_oa->fp = *match;
             //new_oa->fp = *match; //why copy it two times?

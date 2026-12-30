@@ -497,6 +497,7 @@ typedef struct _dhcp_fp_entry {
     uint8_t opt[MAXDHCPOPTS];   /* DHCP Options */
     uint8_t optreqcnt;          /* requested option count (55) */
     uint8_t optreq[MAXDHCPOPTS]; /* requested options (55) */
+    uint32_t reqaddr;           /* requested address (50), network order; not part of signatures */
     uint32_t line;              /* config file line */
     struct _dhcp_fp_entry *next;
 } dhcp_fp_entry;
